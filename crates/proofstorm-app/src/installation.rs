@@ -16,6 +16,8 @@ use std::{
 pub const CATALOG_REGISTRY: &str = "proofstorm-registry.localhost:5000";
 pub const OWNER_LABEL: &str = "proofstorm.dev/installation";
 const MANIFEST: &str = "installation.json";
+/// The saved cells, in the installation home.
+pub const DATABASE: &str = "proofstorm.sqlite3";
 /// Kubelet deletes unused images only at 85% of the node filesystem, which under
 /// Docker Desktop is the whole VM disk. Delete images unused for a day instead;
 /// nodes pull them again from the installation registry or upstream. The age
@@ -218,7 +220,7 @@ impl Installation {
 
     #[must_use]
     pub fn database(&self) -> PathBuf {
-        self.home.join("proofstorm.sqlite3")
+        self.home.join(DATABASE)
     }
 
     #[must_use]

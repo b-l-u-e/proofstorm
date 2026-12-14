@@ -45,6 +45,14 @@ pub(super) fn summary(value: &Value, finish: &Finish) -> String {
         )
     };
     let _ = writeln!(out, "\n  {verdict}");
+    // Recreating runs setup, and plain setup would refuse: say only the one.
+    if tally
+        .advice
+        .iter()
+        .any(|next| next.contains("setup --recreate"))
+    {
+        tally.advice.retain(|next| !next.ends_with(" setup."));
+    }
     for next in &tally.advice {
         let _ = writeln!(
             out,
@@ -60,6 +68,7 @@ fn label(check: &Value) -> String {
         "docker" => "Docker".into(),
         "controller_compatibility" => "Controller".into(),
         "tools" => "Tools".into(),
+        "store" => "Cell data".into(),
         "runtime" => "Runtime".into(),
         other => other.replace('_', " "),
     }
@@ -86,6 +95,8 @@ fn line(check: &Value, width: usize, paint: Paint, tally: &mut Tally) -> String 
                 (details["docker_memory_bytes"].as_u64().unwrap_or(0) + (1 << 29)) >> 30
             ),
             Some("tools") => "checksums verified".into(),
+            Some("store") if details["saved"] == false => "none saved yet".into(),
+            Some("store") => "readable by this release".into(),
             Some("runtime") => "controller ready".into(),
             Some("controller_compatibility") => "matches this build".into(),
             _ => "ok".into(),
@@ -163,6 +174,46 @@ mod tests {
                 "",
             ]
             .join("\n")
+        );
+    }
+
+    #[test]
+    fn unreadable_cell_data_says_to_recreate() {
+        let earlier = "the saved cells are from an earlier release, and this release can't read them; run storm setup --recreate, which deletes all cells";
+        let report = json!({"ok": false, "checks": [
+            {"name": "tools", "ok": true, "details": {"checksums_verified": true}},
+            {"name": "store", "ok": false, "message": earlier, "chain": [earlier]},
+            {"name": "runtime", "ok": true, "details": {"controller_ready": true}},
+        ]});
+        assert_eq!(
+            render(&report),
+            [
+                "  ✓ Tools      checksums verified",
+                "  ✗ Cell data  The saved cells are from an earlier release, and this release can't read them",
+                "  ✓ Runtime    controller ready",
+                "",
+                "  ✗ 1 of 3 checks failed",
+                "    Run storm setup --recreate, which deletes all cells.",
+                "",
+            ]
+            .join("\n")
+        );
+        // Tools needing setup too: recreating covers it, so plain setup isn't offered.
+        let tools = "k3d is missing or changed; run storm setup";
+        let both = render(&json!({"ok": false, "checks": [
+            {"name": "tools", "ok": false, "message": tools, "chain": [tools]},
+            {"name": "store", "ok": false, "message": earlier, "chain": [earlier]},
+        ]}));
+        assert!(both.contains("Run storm setup --recreate"), "{both}");
+        assert!(!both.contains("Run storm setup.\n"), "{both}");
+        let fresh = render(&json!({"ok": true, "checks": [
+            {"name": "store", "ok": true, "details": {"saved": false}}]}));
+        assert!(fresh.contains("✓ Cell data  none saved yet"), "{fresh}");
+        let saved = render(&json!({"ok": true, "checks": [
+            {"name": "store", "ok": true, "details": {"saved": true}}]}));
+        assert!(
+            saved.contains("✓ Cell data  readable by this release"),
+            "{saved}"
         );
     }
 

@@ -374,7 +374,7 @@ fn releases_that_change_k3s_advise_recreating_instead_of_setup() {
         "K3D_VERSION=v5.9.0\nK3S_VERSION={}\n",
         saved.trim_start_matches("docker.io/rancher/k3s:")
     ));
-    let same = follow_ups(&installation, Some(&home), &info, true);
+    let same = follow_ups(&installation, Some(&home), &info, true, false);
     assert!(same.iter().all(|action| {
         action
             .command
@@ -382,7 +382,7 @@ fn releases_that_change_k3s_advise_recreating_instead_of_setup() {
             .is_none_or(|command| !command.contains(&"--recreate".to_owned()))
     }));
     info["tools"] = json!("K3D_VERSION=v5.9.0\nK3S_VERSION=v9.9.9-k3s1\n");
-    let actions = follow_ups(&installation, Some(&home), &info, true);
+    let actions = follow_ups(&installation, Some(&home), &info, true, false);
     let commands: Vec<_> = actions.iter().filter_map(|a| a.command.as_ref()).collect();
     assert!(
         commands
@@ -392,6 +392,73 @@ fn releases_that_change_k3s_advise_recreating_instead_of_setup() {
     assert!(commands.iter().all(|command| command[3..] != ["setup"]));
     let advice = serde_json::to_string(&actions).unwrap();
     assert!(advice.contains("docker.io/rancher/k3s:v9.9.9-k3s1") && advice.contains(&saved));
+}
+
+#[tokio::test]
+async fn a_release_that_cant_read_the_saved_cells_advises_recreating() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let installation = managed_fixture(root.path());
+    let home = root.path().join("runtime");
+    crate::installation::Installation::initialize(&home, None, None).unwrap();
+    let info = managed::json(
+        &installation.bundle.join("release-info.json"),
+        2 * 1024 * 1024,
+    )
+    .unwrap();
+    // Stand in for the new release's doctor: it prints its report, then exits
+    // nonzero because a check failed.
+    let launcher = installation.prefix.join("bin/proofstorm");
+    let doctor = |report: &str| {
+        let _ = fs::remove_file(&launcher);
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n[ \"$1 $3 $4\" = \"--home --json doctor\" ] || exit 9\ncat <<'REPORT'\n{report}\nREPORT\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let earlier = r#"{"ok":false,"checks":[{"name":"tools","ok":false},{"name":"store","ok":false,"message":"the saved cells are from an earlier release, and this release can't read them; run storm setup --recreate, which deletes all cells"}]}"#;
+    doctor(earlier);
+    assert!(store_refused(&installation, Some(&home), true).await);
+    let actions = follow_ups(&installation, Some(&home), &info, true, true);
+    let commands: Vec<_> = actions.iter().filter_map(|a| a.command.as_ref()).collect();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command[3..] == ["setup", "--recreate"])
+    );
+    assert!(commands.iter().all(|command| command[3..] != ["setup"]));
+    assert!(
+        serde_json::to_string(&actions)
+            .unwrap()
+            .contains("deletes all cells")
+    );
+    // Other failures, or a release from before this check, refuse nothing.
+    doctor(r#"{"ok":false,"checks":[{"name":"tools","ok":false},{"name":"store","ok":true}]}"#);
+    assert!(!store_refused(&installation, Some(&home), true).await);
+    doctor(r#"{"ok":false,"checks":[{"name":"store","ok":false,"message":"disk I/O error"}]}"#);
+    assert!(!store_refused(&installation, Some(&home), true).await);
+    doctor(r#"{"ok":true,"checks":[{"name":"runtime","ok":true}]}"#);
+    assert!(!store_refused(&installation, Some(&home), true).await);
+    doctor("not json");
+    assert!(!store_refused(&installation, Some(&home), true).await);
+    // No installation yet: nothing to ask.
+    doctor(earlier);
+    assert!(!store_refused(&installation, Some(&root.path().join("none")), true).await);
+    // Still the active release: its own check answers, without running doctor.
+    doctor("not json");
+    assert!(!store_refused(&installation, Some(&home), false).await);
+    let database = home.join(crate::installation::DATABASE);
+    drop(proofstorm_store::Store::open(&database).unwrap());
+    assert!(!store_refused(&installation, Some(&home), false).await);
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute("ALTER TABLE actions ADD COLUMN experiment_id TEXT", [])
+        .unwrap();
+    drop(db);
+    assert!(store_refused(&installation, Some(&home), false).await);
 }
 
 #[test]
@@ -424,7 +491,7 @@ fn custom_runtime_advice_preserves_home_and_never_changes_shared_state() {
         .filter(|p| p.is_file())
         .map(|p| (p.clone(), fs::read(p).unwrap()))
         .collect();
-    let actions = follow_ups(&installation, Some(&home), &info, true);
+    let actions = follow_ups(&installation, Some(&home), &info, true, false);
     assert_eq!(actions.len(), 4);
     let commands: Vec<_> = actions.iter().filter_map(|a| a.command.as_ref()).collect();
     assert_eq!(commands[0][3..], ["gui", "stop"]);
@@ -472,7 +539,7 @@ fn a_stopped_runtime_is_told_to_start_before_setup() {
             .collect()
     };
     // Running: setup alone, as before.
-    let running = follow_ups(&installation, Some(&home), &info, true);
+    let running = follow_ups(&installation, Some(&home), &info, true, false);
     assert_eq!(steps(&running), [vec!["setup".to_owned()]]);
     // Stopped with storm stop (proofnode, PS-60): start, then setup.
     let journal = json!({"format_version":1,"installation_id":runtime.id,"phase":"stopped",
@@ -482,7 +549,7 @@ fn a_stopped_runtime_is_told_to_start_before_setup() {
         serde_json::to_vec(&journal).unwrap(),
     )
     .unwrap();
-    let stopped = follow_ups(&installation, Some(&home), &info, true);
+    let stopped = follow_ups(&installation, Some(&home), &info, true, false);
     assert_eq!(
         steps(&stopped),
         [vec!["start".to_owned()], vec!["setup".to_owned()]]

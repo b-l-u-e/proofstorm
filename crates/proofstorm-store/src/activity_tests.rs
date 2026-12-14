@@ -164,11 +164,22 @@ fn an_action_is_refused_without_permission_and_a_retry_returns_the_first_record(
 fn a_store_from_an_earlier_release_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("earlier.db");
+    // A missing store is fine, and checking never creates one.
+    assert!(!Store::check(&path).unwrap());
+    assert!(!path.exists());
     drop(Store::open(&path).unwrap());
+    assert!(Store::check(&path).unwrap());
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("ALTER TABLE actions ADD COLUMN experiment_id TEXT", [])
         .unwrap();
     drop(db);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        Store::check(&path),
+        Err(StoreError::EarlierRelease)
+    ));
+    // The check is read-only: setup and doctor ask it before changing anything.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     match Store::open(&path) {
         Err(StoreError::EarlierRelease) => {}
         Err(other) => panic!("expected the earlier-release refusal, got {other}"),

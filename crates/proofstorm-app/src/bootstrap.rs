@@ -299,6 +299,19 @@ pub(crate) fn check_verified_runtime(
     healthy(installation, &controller)
 }
 
+/// Whether this release can read the cells saved in `home`, and whether any
+/// are saved. Setup, doctor and update's advice share it (PS-72, PS-73); it
+/// never creates or changes the store.
+pub fn store_readable(home: &Path) -> Result<bool> {
+    match proofstorm_store::Store::check(home.join(crate::installation::DATABASE)) {
+        Err(proofstorm_store::StoreError::EarlierRelease) => bail!(
+            "the saved cells are from an earlier release, and this release can't read them; run {} setup --recreate, which deletes all cells",
+            crate::command_name()
+        ),
+        saved => Ok(saved?),
+    }
+}
+
 /// Read-only checks, including before an installation exists. No grants or state writes.
 #[must_use]
 pub fn doctor(home: &Path) -> Value {
@@ -327,6 +340,10 @@ pub fn doctor(home: &Path) -> Value {
             }
             Ok(json!({"checksums_verified":true}))
         })(),
+    );
+    check(
+        "store",
+        store_readable(home).map(|saved| json!({"saved":saved})),
     );
     check(
         "runtime",
@@ -388,6 +405,9 @@ pub fn setup_with_progress(
             "controller is development-only; local tests require --allow-development"
         );
     }
+    // Refuse before any step, so a new controller never lands on cells this
+    // release can't read (PS-73).
+    store_readable(home)?;
     progress(Plan(&setup_steps(prepare_only, prefetch_all)));
     progress(Step("Docker"));
     progress(Detail("Checking Docker"));

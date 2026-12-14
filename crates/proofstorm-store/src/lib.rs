@@ -40,7 +40,7 @@ use proofstorm_core::{
     CellSpec, OperationArtifact, OperationKind, OperationPhase, PublishedRevision, default_catalog,
     effective_catalog, resolve_effective_cell, resolve_lock, validate_cell,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -194,6 +194,20 @@ pub struct DraftDiff {
     pub policy_changed: bool,
 }
 
+/// Earlier releases recorded actions under runs and sessions; no migration
+/// during alpha. Refuse before changing anything.
+fn refuse_earlier(connection: &Connection) -> Result<(), StoreError> {
+    let earlier: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('actions') WHERE name = 'experiment_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if earlier {
+        return Err(StoreError::EarlierRelease);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
@@ -217,22 +231,27 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    /// Whether this release can read the store at `path`, and whether one
+    /// exists. Opens it read-only and never creates or changes it, so setup,
+    /// doctor and update's advice can all ask before acting (PS-72, PS-73).
+    pub fn check(path: impl AsRef<Path>) -> Result<bool, StoreError> {
+        let path = path.as_ref();
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        refuse_earlier(&connection)?;
+        Ok(true)
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "the complete SQLite schema is intentionally visible as one atomic initialization contract"
     )]
     fn from_connection(connection: Connection) -> Result<Self, StoreError> {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Earlier releases recorded actions under runs and sessions; no
-        // migration during alpha. Refuse before changing anything.
-        let earlier: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('actions') WHERE name = 'experiment_id')",
-            [],
-            |row| row.get(0),
-        )?;
-        if earlier {
-            return Err(StoreError::EarlierRelease);
-        }
+        refuse_earlier(&connection)?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;

@@ -144,7 +144,8 @@ async fn execute(
         result.activation_changed = active_id != installation.id;
         let active_info = managed::json(&active.join("release-info.json"), 2 * 1024 * 1024)?;
         result.installed_version = active_info["version"].as_str().map(str::to_owned);
-        result.required_actions = follow_ups(installation, home, &active_info, result.activation_changed);
+        let refused = store_refused(installation, home, result.activation_changed).await;
+        result.required_actions = follow_ups(installation, home, &active_info, result.activation_changed, refused);
         ensure!(active == installation.bundle, "active installation changed; retry from its current launcher");
         if check {
             result.status = match ordering { std::cmp::Ordering::Less => "update_available", std::cmp::Ordering::Equal => "up_to_date", std::cmp::Ordering::Greater => "installed_newer" }.into();
@@ -209,7 +210,8 @@ async fn execute(
         result.activation_changed = active_id != installation.id;
         let info = managed::json(&active.join("release-info.json"), 2 * 1024 * 1024)?;
         result.installed_version = info["version"].as_str().map(str::to_owned);
-        result.required_actions = follow_ups(installation, home, &info, result.activation_changed);
+        let refused = store_refused(installation, home, result.activation_changed).await;
+        result.required_actions = follow_ups(installation, home, &info, result.activation_changed, refused);
         let verification = installation.verify(&active).await;
         result.verification_passed = verification.is_ok();
         let installed = installed?;
@@ -238,11 +240,53 @@ async fn execute(
     Ok(())
 }
 
+/// Whether the active release can't read the saved cells. Only that release
+/// knows its own store format, so it decides (PS-72): this one directly when
+/// it is still active, otherwise the new one's doctor. No clear answer, as
+/// from a release older than this check, refuses nothing.
+async fn store_refused(installation: &Managed, home: Option<&Path>, changed: bool) -> bool {
+    let default_home = installation.root.join("state");
+    let home = home.unwrap_or(&default_home);
+    if !home.join("installation.json").exists() {
+        return false;
+    }
+    if !changed {
+        return matches!(
+            proofstorm_store::Store::check(home.join(crate::installation::DATABASE)),
+            Err(proofstorm_store::StoreError::EarlierRelease)
+        );
+    }
+    let doctor = advice_command(installation, home, &["--json", "doctor"]);
+    let mut command = Command::new(&doctor[0]);
+    command.args(&doctor[1..]);
+    // Doctor exits nonzero whenever a check fails; only the report matters.
+    let Ok(output) = process::run(command, Duration::from_secs(60), None).await else {
+        return false;
+    };
+    serde_json::Deserializer::from_str(&output.stdout)
+        .into_iter::<Value>()
+        .next()
+        .and_then(Result::ok)
+        .is_some_and(|report| {
+            report["checks"].as_array().is_some_and(|checks| {
+                // Only the earlier-release refusal, never an unreadable file.
+                checks.iter().any(|check| {
+                    check["name"] == "store"
+                        && check["ok"] == false
+                        && check["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("setup --recreate"))
+                })
+            })
+        })
+}
+
 fn follow_ups(
     installation: &Managed,
     home: Option<&Path>,
     info: &Value,
     changed: bool,
+    store_refused: bool,
 ) -> Vec<FollowUp> {
     let default_home = installation.root.join("state");
     let home = home.unwrap_or(&default_home);
@@ -301,6 +345,11 @@ fn follow_ups(
             message: format!(
                 "This release runs Kubernetes from {release}; this installation's cluster uses {saved}. Kubernetes cannot be upgraded in place: recreate the installation, which deletes all cells, then reconnect coding agents."
             ),
+            command: Some(advice_command(installation, home, &["setup", "--recreate"])),
+        });
+    } else if store_refused {
+        actions.push(FollowUp {
+            message: "This release can't read the cells the previous release saved, and cell data isn't migrated during alpha: recreate the installation, which deletes all cells, then reconnect coding agents.".into(),
             command: Some(advice_command(installation, home, &["setup", "--recreate"])),
         });
     } else if refresh {

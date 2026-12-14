@@ -40,6 +40,38 @@ fn deployment_refuses_retired_actions_before_replacing_runtime_schemas() {
 }
 
 #[test]
+fn setup_and_doctor_share_one_read_only_store_check() {
+    let home = tempfile::tempdir().unwrap();
+    let database = home.path().join(crate::installation::DATABASE);
+    assert!(!store_readable(home.path()).unwrap());
+    assert!(!database.exists(), "checking must not create the store");
+    drop(proofstorm_store::Store::open(&database).unwrap());
+    assert!(store_readable(home.path()).unwrap());
+    // An alpha.18 store: actions still belong to runs and sessions.
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute("ALTER TABLE actions ADD COLUMN experiment_id TEXT", [])
+        .unwrap();
+    drop(db);
+    let message = format!("{:#}", store_readable(home.path()).unwrap_err());
+    assert!(
+        message.contains("earlier release")
+            && message.contains("setup --recreate")
+            && message.contains("deletes all cells"),
+        "{message}"
+    );
+    let report = doctor(home.path());
+    let store = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "store")
+        .unwrap();
+    assert_eq!(store["ok"], false);
+    assert_eq!(store["message"], message);
+    assert_eq!(report["ok"], false);
+}
+
+#[test]
 fn deployment_refuses_cells_that_carry_their_spec_inline() {
     // Cells from before revisions moved out of the cell carry `cell` and `lock`.
     let mut resources = json!({"items":[{"metadata":{"name":"old-cell"},"spec":{
