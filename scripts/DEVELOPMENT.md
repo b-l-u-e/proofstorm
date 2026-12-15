@@ -298,6 +298,9 @@ fresh test runtime. Attachment checks use private test projects and homes.
 `agent-config` needs no agent installations; `agent-clients` adds actual client
 MCP discovery without starting a model or approving trust.
 
+The GUI gate checks the viewer is open to any host name, actions refuse anything
+but a local browser, and `gui start --listen` is kept across restarts.
+
 The PTY gate tests real setup/GUI progress and human/JSON output. Browser appearance,
 folder picking, vendor buttons, and native project handoff require a separate
 manual desktop session; the headless GUI gate does not claim to test those.

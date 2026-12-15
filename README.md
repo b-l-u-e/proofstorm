@@ -54,6 +54,21 @@ Prefer a browser? Run `storm gui`. It opens your default browser and offers
 launch buttons for detected native apps on macOS. Add `--desktop` to an `agent open`
 command to launch a native app instead of its CLI.
 
+The GUI listens on 127.0.0.1:7867, so only this machine can open it (another free
+port if a program already holds 7867). To view it from other machines, start it on
+another address. Proofstorm keeps the address for later starts:
+
+```sh
+storm gui start --listen 0.0.0.0:7867
+```
+
+There is no sign-in: anyone who can reach that address sees your cells. Expose it
+the way you would any dev tool, behind your own firewall, VPN or reverse proxy.
+Other machines get a viewer. Agent launch, the folder picker and local connections
+work only in a browser on the machine running Proofstorm, opened at localhost.
+Serve the GUI at the root of a host or port; a sub-path such as `/proofstorm/`
+doesn't work.
+
 To free resources while keeping your cells for later:
 
 ```sh

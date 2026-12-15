@@ -6,11 +6,18 @@ use std::{
     fmt::Write as _,
     fs,
     io::Write,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 pub(super) const RECORD: &str = "gui-process.json";
+/// The address the user chose with `gui start --listen`, kept for later starts.
+pub(super) const SETTINGS: &str = "gui-settings.json";
+/// Where the GUI listens until the user chooses: this machine only, on a port
+/// that stays the same across restarts unless another program holds it.
+pub(super) const DEFAULT_LISTEN: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7867);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,12 +30,29 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_sha256: Option<String>,
     pub pid: u32,
+    /// Records from earlier releases lack it; those GUIs listened on 127.0.0.1.
+    #[serde(default = "loopback")]
+    pub address: IpAddr,
     pub port: u16,
 }
 
+fn loopback() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
 impl Record {
+    pub fn listen(&self) -> SocketAddr {
+        SocketAddr::new(self.address, self.port)
+    }
+    /// The URL this machine reaches the GUI at. A GUI on every address
+    /// (0.0.0.0 or ::) is reached through loopback, where its actions work.
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        let address = match self.address {
+            IpAddr::V4(address) if address.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(address) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            address => address,
+        };
+        format!("http://{}", SocketAddr::new(address, self.port))
     }
     pub fn health(&self) -> serde_json::Value {
         serde_json::json!({"installation_id":self.installation_id,"instance":self.instance,
@@ -99,6 +123,33 @@ pub(super) fn record(home: &Path, installation: &str) -> Result<Option<Record>> 
             Ok(record)
         })
         .transpose()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    listen: SocketAddr,
+}
+
+/// The address the user chose with `gui start --listen`, if any.
+pub(super) fn chosen_listen(home: &Path) -> Result<Option<SocketAddr>> {
+    read(&home.join(SETTINGS))?
+        .map(|bytes| {
+            serde_json::from_slice::<Settings>(&bytes)
+                .map(|settings| settings.listen)
+                .with_context(|| {
+                    format!(
+                        "{} is invalid; choose an address again with {} gui start --listen ADDRESS:PORT",
+                        home.join(SETTINGS).display(),
+                        crate::command_name()
+                    )
+                })
+        })
+        .transpose()
+}
+
+pub(super) fn choose_listen(home: &Path, listen: SocketAddr) -> Result<()> {
+    save(&home.join(SETTINGS), &Settings { listen })
 }
 
 pub(super) fn remove_owned(home: &Path, expected: &Record) -> Result<()> {

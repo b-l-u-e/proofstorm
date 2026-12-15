@@ -263,14 +263,19 @@ enum GuiCommand {
         #[arg(long, value_name = "PATH")]
         project: Option<PathBuf>,
     },
-    /// Print a sign-in link to open in any browser, without opening one.
+    /// Print the GUI's link for any browser on this machine, without opening one.
     Link {
         /// Project folder; defaults to the current directory.
         #[arg(long, value_name = "PATH")]
         project: Option<PathBuf>,
     },
     /// Start the GUI service without a browser.
-    Start,
+    Start {
+        /// Address to listen on, such as 0.0.0.0:7867 to let other machines
+        /// view the GUI; kept for later starts. Default 127.0.0.1:7867.
+        #[arg(long, value_name = "ADDRESS:PORT")]
+        listen: Option<std::net::SocketAddr>,
+    },
     /// Stop the GUI service; cells keep running.
     Stop,
     /// Show GUI service status.
@@ -556,7 +561,7 @@ impl Command {
             }) => {
                 if matches!(
                     command,
-                    Some(GuiCommand::Start | GuiCommand::Stop | GuiCommand::Status)
+                    Some(GuiCommand::Start { .. } | GuiCommand::Stop | GuiCommand::Status)
                 ) && project.is_some()
                 {
                     return Err(clap::Error::raw(
@@ -568,7 +573,10 @@ impl Command {
                 match command {
                     Some(GuiCommand::Stop) => Action::Stop,
                     Some(GuiCommand::Status) => Action::GuiStatus,
-                    Some(GuiCommand::Start) => Action::GuiStart { allow_development },
+                    Some(GuiCommand::Start { listen }) => Action::GuiStart {
+                        allow_development,
+                        listen,
+                    },
                     Some(
                         GuiCommand::Open { project: selected }
                         | GuiCommand::Link { project: selected },

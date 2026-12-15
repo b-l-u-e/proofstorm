@@ -271,8 +271,11 @@ async fn run() -> Result<()> {
             "the managed GUI uses only the installation's private runtime; remove overrides"
         );
         return match &command {
-            Command::GuiStart { allow_development } => output.show(
-                &proofstorm_app::gui::start_service(home, *allow_development, &|report| {
+            Command::GuiStart {
+                allow_development,
+                listen,
+            } => output.show(
+                &proofstorm_app::gui::start_service(home, *allow_development, *listen, &|report| {
                     output.report(report);
                 })
                 .await?,

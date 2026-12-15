@@ -1,19 +1,22 @@
-//! Session authentication and narrow onboarding commands; no shell or generic file APIs.
+//! The GUI's HTTP boundary. Any browser that reaches the GUI gets the viewer.
+//! Actions act on this machine (an agent app, a folder dialog, a local
+//! connection), so only a browser on this machine, at localhost, may run them.
+//! No shell or generic file APIs.
 use super::Session;
 use crate::http::{Body, json};
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode, body::Incoming};
 use serde::Deserialize;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
-fn header<'a>(request: &'a Request<Incoming>, name: &str) -> &'a str {
-    request
-        .headers()
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-}
+const LOCAL_ONLY: &str =
+    "This works only in a browser on the machine running Proofstorm, opened at localhost.";
 
 fn constant_eq(left: &str, right: &str) -> bool {
     left.len() == right.len()
@@ -24,26 +27,43 @@ fn constant_eq(left: &str, right: &str) -> bool {
             == 0
 }
 
-pub(super) fn authorized(
-    headers: &hyper::HeaderMap,
-    token: &str,
-    cookie_name: &str,
-) -> (bool, bool, bool) {
-    let get = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-    };
-    let bearer = get("authorization")
+fn get<'a>(headers: &'a hyper::HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+/// The CLI's token from the record file; browsers never get it.
+pub(super) fn bearer(headers: &hyper::HeaderMap, token: &str) -> bool {
+    get(headers, "authorization")
         .strip_prefix("Bearer ")
-        .is_some_and(|v| constant_eq(v, token));
-    let cookie = get("cookie")
-        .split(';')
-        .filter_map(|part| part.trim().split_once('='))
-        .any(|(name, value)| name == cookie_name && constant_eq(value, token));
-    let csrf = constant_eq(get("x-proofstorm-session"), token);
-    (bearer, cookie, csrf)
+        .is_some_and(|v| constant_eq(v, token))
+}
+
+/// A browser on this machine that reached the GUI by a loopback name. A
+/// request through a proxy counts as remote, even from a proxy on this machine.
+pub(super) fn local(headers: &hyper::HeaderMap, peer: SocketAddr) -> bool {
+    let loopback_name = get(headers, "host")
+        .parse::<hyper::http::uri::Authority>()
+        .is_ok_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+    let forwarded = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name));
+    peer.ip().to_canonical().is_loopback() && loopback_name && !forwarded
 }
 
 fn fail(status: StatusCode, message: &str) -> Response<Body> {
@@ -54,7 +74,7 @@ async fn body<T: serde::de::DeserializeOwned>(
     request: &mut Request<Incoming>,
 ) -> anyhow::Result<T> {
     anyhow::ensure!(
-        header(request, "content-type").split(';').next() == Some("application/json"),
+        get(request.headers(), "content-type").split(';').next() == Some("application/json"),
         "JSON content type required"
     );
     let bytes = tokio::time::timeout(Duration::from_secs(3), async {
@@ -92,67 +112,34 @@ struct FolderRequest {
     project: Option<PathBuf>,
 }
 
-/// Return None only for authenticated reads or public static assets.
+/// Return None for reads the shared HTTP handler serves: views and assets.
+/// The server loop has already refused requests from other sites.
 #[allow(
     clippy::too_many_lines,
-    reason = "keep authentication gates next to the complete typed action allowlist"
+    reason = "keep the request checks next to the complete typed action allowlist"
 )]
 pub(crate) async fn route(
     request: &mut Request<Incoming>,
+    peer: SocketAddr,
     session: Arc<Session>,
     cells: crate::cell::Cells,
     connections: Arc<super::connections::Connections>,
 ) -> Option<Response<Body>> {
     let path = request.uri().path().to_owned();
-    let origin = session.record.url();
-    let expected_host = format!("127.0.0.1:{}", session.record.port);
-    let (bearer, cookie, csrf) = authorized(
-        request.headers(),
-        &session.record.token,
-        &session.cookie_name(),
-    );
-    let same_origin = header(request, "origin") == origin;
+    let bearer = bearer(request.headers(), &session.record.token);
     let read = request.method() == hyper::Method::GET;
-    if header(request, "host") != expected_host
-        || (!header(request, "origin").is_empty() && !same_origin)
-        || matches!(
-            header(request, "sec-fetch-site"),
-            "cross-site" | "same-site"
-        )
+    // Everything under /v1/gui/ acts on or describes this machine, so only the
+    // CLI or a browser on this machine gets it; other machines get the views.
+    if path.starts_with("/v1/gui/") && !bearer && !local(request.headers(), peer) {
+        return Some(fail(StatusCode::FORBIDDEN, LOCAL_ONLY));
+    }
+    // Actions are POSTs. A browser sends Origin with every one, so requiring it
+    // keeps forms and other non-script requests out.
+    if !read
+        && (request.method() != hyper::Method::POST
+            || !bearer && get(request.headers(), "origin").is_empty())
     {
-        return Some(fail(
-            StatusCode::FORBIDDEN,
-            "This GUI accepts only its own local origin.",
-        ));
-    }
-    if !read && (request.method() != hyper::Method::POST || !(bearer || same_origin && csrf)) {
-        return Some(fail(
-            StatusCode::FORBIDDEN,
-            "Authenticated same-origin action required.",
-        ));
-    }
-    if path == "/v1/gui/session" && !read && csrf {
-        let mut response = json(StatusCode::OK, &json!({"authenticated":true}));
-        response.headers_mut().insert(
-            "set-cookie",
-            format!(
-                "{}={}; Path=/; HttpOnly; SameSite=Strict",
-                session.cookie_name(),
-                session.record.token
-            )
-            .parse()
-            .unwrap(),
-        );
-        return Some(response);
-    }
-    if path.starts_with("/v1/") && !(bearer || cookie) {
-        return Some(fail(
-            StatusCode::UNAUTHORIZED,
-            &format!(
-                "Run {} gui link, then open the printed link in this browser.",
-                crate::command_name()
-            ),
-        ));
+        return Some(fail(StatusCode::FORBIDDEN, LOCAL_ONLY));
     }
     let response = match (request.method().as_str(), path.as_str()) {
         ("GET", "/v1/gui/connections") => {

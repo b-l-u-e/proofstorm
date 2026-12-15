@@ -41,15 +41,7 @@ mod theme;
 #[cfg(target_arch = "wasm32")]
 fn main() {
     console_error_panic_hook::set_once();
-    // Authentication runs before mounting. Leptos initializes its own executor
-    // during mount, so this first future must use the browser executor directly.
-    wasm_bindgen_futures::spawn_local(async {
-        let seed = gui::bootstrap().await;
-        leptos::mount::mount_to_body(move || {
-            leptos::prelude::provide_context(seed.clone());
-            app::App()
-        });
-    });
+    leptos::mount::mount_to_body(app::App);
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {

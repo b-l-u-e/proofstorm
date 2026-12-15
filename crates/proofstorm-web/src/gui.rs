@@ -17,38 +17,28 @@ fn AgentMark(agent: &'static str) -> impl IntoView {
     view! { <svg class="gui-agent-mark" viewBox=if agent=="opencode" {"0 0 16 20"} else {"0 0 40 40"} fill="currentColor" aria-hidden="true"><path d=path /></svg> }
 }
 
-#[derive(Clone, Default)]
-pub struct Seed {
-    project: String,
-    error: Option<String>,
-    managed: bool,
-}
-
-pub async fn bootstrap() -> Seed {
+/// The project `storm gui` opened this page for, from the link's fragment, or
+/// the one this tab used last.
+fn initial_project() -> String {
     let Some(window) = web_sys::window() else {
-        return Seed::default();
+        return String::new();
     };
     let storage = window.session_storage().ok().flatten();
-    let mut seed = Seed {
-        project: storage
-            .as_ref()
-            .and_then(|s| s.get_item("proofstorm.gui.project").ok().flatten())
-            .unwrap_or_default(),
-        ..Seed::default()
-    };
+    let stored = storage
+        .as_ref()
+        .and_then(|s| s.get_item("proofstorm.gui.project").ok().flatten())
+        .unwrap_or_default();
     let hash = window.location().hash().unwrap_or_default();
-    let Ok(params) = web_sys::UrlSearchParams::new_with_str(hash.trim_start_matches('#')) else {
-        return seed;
+    let Some(project) = web_sys::UrlSearchParams::new_with_str(hash.trim_start_matches('#'))
+        .ok()
+        .and_then(|params| params.get("project"))
+    else {
+        return stored;
     };
-    let Some(token) = params.get("session") else {
-        return seed;
-    };
-    seed.managed = true;
-    seed.project = params.get("project").unwrap_or_default();
     if let Some(storage) = storage {
-        let _ = storage.set_item("proofstorm.gui.project", &seed.project);
+        let _ = storage.set_item("proofstorm.gui.project", &project);
     }
-    // Remove the bearer fragment from the current history entry before any API work.
+    // Keep the address bar clean; a reload reuses the stored project.
     if let Ok(history) = window.history() {
         let path = format!(
             "{}{}",
@@ -57,24 +47,14 @@ pub async fn bootstrap() -> Seed {
         );
         let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
     }
-    if let Err(error) = post("/v1/gui/session", &token, json!({})).await {
-        seed.error = Some(error);
-    }
-    seed
+    project
 }
 
-async fn post(path: &str, token: &str, value: Value) -> Result<Value, String> {
+async fn post(path: &str, value: Value) -> Result<Value, String> {
     let controller = web_sys::AbortController::new().map_err(|_| "Browser request unavailable")?;
     let abort = controller.clone();
-    let _timer = gloo_timers::callback::Timeout::new(
-        if path.ends_with("/session") {
-            10_000
-        } else {
-            240_000
-        },
-        move || abort.abort(),
-    );
-    let response=Request::post(path).header("X-Proofstorm-Session",token)
+    let _timer = gloo_timers::callback::Timeout::new(240_000, move || abort.abort());
+    let response=Request::post(path)
         .abort_signal(Some(&controller.signal())).json(&value).map_err(|_|"Invalid request")?
         .send().await.map_err(|_|"The GUI could not be reached. Reopen it with proofstorm gui; an accepted attachment may still finish.".to_owned())?;
     let ok = response.ok();
@@ -96,7 +76,9 @@ async fn post(path: &str, token: &str, value: Value) -> Result<Value, String> {
 
 #[derive(Clone, Copy)]
 struct Launcher {
-    managed: RwSignal<bool>,
+    /// Whether this browser is on the machine running Proofstorm, which alone
+    /// gets the launcher and connections; `None` until the server answers.
+    local: RwSignal<Option<bool>>,
     context: RwSignal<Option<Value>>,
     project: RwSignal<String>,
     harness: RwSignal<String>,
@@ -116,16 +98,15 @@ struct Launcher {
     reason = "the shared session owns loading, activation and serialized launch state"
 )]
 pub fn provide_launcher() {
-    let seed = use_context::<Seed>().unwrap_or_default();
-    let managed = RwSignal::new(seed.managed);
+    let local = RwSignal::new(None::<bool>);
     let context = RwSignal::new(None::<Value>);
-    let project = RwSignal::new(seed.project);
+    let project = RwSignal::new(initial_project());
     let harness = RwSignal::new("codex".to_owned());
     let modal = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let picking = RwSignal::new(false);
     let conflict = RwSignal::new(None::<Value>);
-    let error = RwSignal::new(seed.error);
+    let error = RwSignal::new(None::<String>);
     let result = RwSignal::new(None::<Value>);
     let generation = RwSignal::new(0_u64);
 
@@ -137,7 +118,8 @@ pub fn provide_launcher() {
                 abort.abort();
             }
         });
-        if let Ok(response) = Request::get("/v1/gui/context")
+        // The server refuses the context to browsers on other machines.
+        let response = Request::get("/v1/gui/context")
             .abort_signal(
                 controller
                     .as_ref()
@@ -145,43 +127,32 @@ pub fn provide_launcher() {
                     .as_ref(),
             )
             .send()
-            .await
+            .await;
+        let status = response
+            .as_ref()
+            .map_or(0, gloo_net::http::Response::status);
+        if let Ok(response) = response
+            && response.ok()
+            && let Ok(value) = response.json::<Value>().await
         {
-            if response.ok() {
-                if let Ok(value) = response.json::<Value>().await {
-                    managed.set(true);
-                    generation.set(value["activation_generation"].as_u64().unwrap_or(0));
-                    context.set(Some(value));
-                }
-            } else if response.status() == 401 {
-                managed.set(true);
-                error.set(Some(
-                    "Run storm gui link, then open the printed link in this browser.".into(),
-                ));
-            }
-        }
-        if context.get_untracked().is_none()
-            && managed.get_untracked()
-            && error.get_untracked().is_none()
-        {
+            generation.set(value["activation_generation"].as_u64().unwrap_or(0));
+            context.set(Some(value));
+        } else if status == 503 {
             error.set(Some(
                 "Could not check installed apps. Reload this page or run proofstorm gui again."
                     .into(),
             ));
         }
+        local.set(Some(context.get_untracked().is_some() || status == 503));
     });
 
     // Existing tabs may acknowledge a focus request. If the browser refuses focus,
     // the launcher falls back to its normal default-browser URL open operation.
     let polling = RwSignal::new(false);
     let interval = gloo_timers::callback::Interval::new(1000, move || {
-        if polling.get_untracked() {
+        if polling.get_untracked() || context.get_untracked().is_none() {
             return;
         }
-        let Some(ctx) = context.get_untracked() else {
-            return;
-        };
-        let token = ctx["csrf"].as_str().unwrap_or_default().to_owned();
         polling.set(true);
         spawn_local(async move {
             if let Ok(response) = Request::get("/v1/gui/activation").send().await {
@@ -219,12 +190,8 @@ pub fn provide_launcher() {
                                     .document()
                                     .is_some_and(|d| d.has_focus().unwrap_or(false))
                                 {
-                                    let _ = post(
-                                        "/v1/gui/focus-ack",
-                                        &token,
-                                        json!({"generation":next}),
-                                    )
-                                    .await;
+                                    let _ =
+                                        post("/v1/gui/focus-ack", json!({"generation":next})).await;
                                 }
                             }
                         }
@@ -253,7 +220,6 @@ pub fn provide_launcher() {
                 return;
             }
             let folder = project.get_untracked();
-            let token = ctx["csrf"].as_str().unwrap_or_default().to_owned();
             harness.set(agent.into());
             busy.set(true);
             conflict.set(None);
@@ -262,7 +228,6 @@ pub fn provide_launcher() {
             spawn_local(async move {
                 match post(
                     "/v1/gui/open",
-                    &token,
                     json!({"project":folder,"harness":agent,"replace_connection":confirmation}),
                 )
                 .await
@@ -279,13 +244,9 @@ pub fn provide_launcher() {
     );
 
     let pick_folder = Callback::new(move |()| {
-        if busy.get_untracked() {
+        if busy.get_untracked() || context.get_untracked().is_none() {
             return;
         }
-        let Some(ctx) = context.get_untracked() else {
-            return;
-        };
-        let token = ctx["csrf"].as_str().unwrap_or_default().to_owned();
         let current = project.get_untracked();
         busy.set(true);
         picking.set(true);
@@ -293,7 +254,6 @@ pub fn provide_launcher() {
         spawn_local(async move {
             match post(
                 "/v1/gui/pick-folder",
-                &token,
                 json!({"project":(!current.is_empty()).then_some(current)}),
             )
             .await
@@ -318,7 +278,7 @@ pub fn provide_launcher() {
     });
 
     provide_context(Launcher {
-        managed,
+        local,
         context,
         project,
         harness,
@@ -336,7 +296,7 @@ pub fn provide_launcher() {
 #[component]
 pub fn GuiControls() -> impl IntoView {
     let Launcher {
-        managed,
+        local,
         modal,
         busy,
         conflict,
@@ -357,7 +317,7 @@ pub fn GuiControls() -> impl IntoView {
         }
     };
     view! {
-        <Show when=move ||managed.get()>
+        <Show when=move ||local.get() == Some(true)>
             <button class="gui-trigger" node_ref=trigger disabled=move ||busy.get() on:click=move |_| {
                 result.set(None);
                 conflict.set(None);
@@ -468,13 +428,27 @@ fn AgentLauncher() -> impl IntoView {
 /// The exact same buttons, folder and conflict handling used by the dialog.
 #[component]
 pub fn EmptyAgentLauncher() -> impl IntoView {
-    let Launcher { managed, .. } = expect_context::<Launcher>();
-    view! {
-        <Show when=move ||managed.get()>
+    let Launcher { local, .. } = expect_context::<Launcher>();
+    move || {
+        match local.get() {
+        None => ().into_any(),
+        Some(true) => view! {
             <div class="empty-agent-launcher">
                 <p class="empty-agent-intro">"Open a coding agent to create your first cell."</p>
                 <AgentLauncher />
             </div>
-        </Show>
+        }
+        .into_any(),
+        Some(false) => view! {
+            <p class="empty-agent-intro">"No cells yet. Create one from a coding agent on the machine running Proofstorm."</p>
+        }
+        .into_any(),
     }
+    }
+}
+
+/// Whether this browser is on the machine running Proofstorm; `None` until
+/// the launcher's context check answers. Needs `provide_launcher` first.
+pub fn local() -> RwSignal<Option<bool>> {
+    expect_context::<Launcher>().local
 }

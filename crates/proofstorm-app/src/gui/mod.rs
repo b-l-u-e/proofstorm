@@ -1,4 +1,5 @@
-//! Installed GUI lifecycle and authenticated, project-scoped onboarding.
+//! Installed GUI lifecycle. The GUI is a viewer any browser can open; its
+//! project onboarding actions work only in a browser on this machine.
 pub(crate) mod connections;
 mod folder;
 mod server;
@@ -17,6 +18,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::{
     io::{Read, Seek},
+    net::SocketAddr,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -49,15 +51,26 @@ pub async fn open(
     no_open: bool,
     progress: &dyn Fn(Report),
 ) -> Result<Value> {
-    open_inner(home, Some(project), allow_development, no_open, progress).await
+    open_inner(
+        home,
+        Some(project),
+        allow_development,
+        no_open,
+        None,
+        progress,
+    )
+    .await
 }
 
+/// Start the GUI without a browser. `listen` moves it to another address,
+/// kept for later starts.
 pub async fn start_service(
     home: &Path,
     allow_development: bool,
+    listen: Option<SocketAddr>,
     progress: &dyn Fn(Report),
 ) -> Result<Value> {
-    open_inner(home, None, allow_development, true, progress).await
+    open_inner(home, None, allow_development, true, listen, progress).await
 }
 
 async fn open_inner(
@@ -65,6 +78,7 @@ async fn open_inner(
     project: Option<&Path>,
     allow_development: bool,
     no_open: bool,
+    listen: Option<SocketAddr>,
     progress: &dyn Fn(Report),
 ) -> Result<Value> {
     progress(Detail("Checking Proofstorm files"));
@@ -84,12 +98,14 @@ async fn open_inner(
         .transpose()?;
     progress(Detail("Checking existing GUI"));
     let _control = state::lease(&installation.home, "gui-control-lock.sqlite3")?;
+    if let Some(listen) = listen {
+        state::choose_listen(&installation.home, listen)?;
+    }
     let (record, reused) = ensure_service(&verified, progress).await?;
-    // Only the explicit link command returns browser credentials to stdout.
     let link = if no_open {
         project
             .as_deref()
-            .map(|p| sign_in_url(&record, p))
+            .map(|p| project_url(&record, p))
             .transpose()?
     } else {
         None
@@ -114,7 +130,7 @@ async fn open_inner(
         "existing_tab_focused"
     } else {
         progress(Detail("Opening default browser"));
-        let url = sign_in_url(
+        let url = project_url(
             &record,
             project.as_deref().context("project folder missing")?,
         )?;
@@ -144,35 +160,42 @@ async fn open_inner(
         "opened_default_browser"
     };
     Ok(
-        json!({"url":link.as_deref().unwrap_or(&record.url()),"sign_in_link":link.is_some(),"reused_server":reused,"browser":browser,"project":project,
+        json!({"url":link.as_deref().unwrap_or(&record.url()),"link":link.is_some(),"listen":record.listen(),"reused_server":reused,"browser":browser,"project":project,
         "attached":false,"tab_focus":"best_effort","note":format!("Stop the GUI: {} gui stop. Cells keep running.", crate::command_name())}),
     )
 }
 
-fn sign_in_url(record: &Record, project: &Path) -> Result<String> {
-    let fragment = serde_urlencoded::to_string([
-        ("session", record.token.as_str()),
-        ("project", project.to_str().context("non-UTF-8 project")?),
-    ])?;
+/// The GUI's local URL; the fragment names the project for the launcher and
+/// never reaches the server.
+fn project_url(record: &Record, project: &Path) -> Result<String> {
+    let fragment =
+        serde_urlencoded::to_string([("project", project.to_str().context("non-UTF-8 project")?)])?;
     Ok(format!("{}/#{fragment}", record.url()))
 }
 
 // Caller holds installation and GUI control locks throughout replacement.
+// A running GUI moves when the user chose another address for it.
 async fn ensure_service(
     verified: &crate::artifacts::Verified,
     progress: &dyn Fn(Report),
 ) -> Result<(Record, bool)> {
     let home = &verified.installation.home;
+    let chosen = state::chosen_listen(home)?;
     if let Some(record) = state::record(home, &verified.installation.id)?.filter(|r| r.port != 0)
         && health(&record).await.unwrap_or(false)
     {
-        if record.executable == verified.executable
-            && record.build_sha256.as_deref() == Some(&verified.executable_sha256)
-        {
+        let current = record.executable == verified.executable
+            && record.build_sha256.as_deref() == Some(&verified.executable_sha256);
+        let moved = chosen.is_some_and(|chosen| chosen != record.listen());
+        if current && !moved {
             progress(Detail("Reusing running GUI"));
             return Ok((record, true));
         }
-        progress(Detail("Restarting GUI with the current build"));
+        progress(Detail(if moved {
+            "Restarting GUI on the new address"
+        } else {
+            "Restarting GUI with the current build"
+        }));
         stop_record(home, &record).await?;
     }
     Ok((start(verified, progress).await?, false))
@@ -193,6 +216,7 @@ async fn start(verified: &crate::artifacts::Verified, progress: &dyn Fn(Report))
         executable: verified.executable.clone(),
         build_sha256: Some(verified.executable_sha256.clone()),
         pid: 0,
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: 0,
     };
     state::save(&installation.home.join(RECORD), &record)?;
@@ -278,12 +302,12 @@ async fn activate(record: &Record, project: &Path) -> Result<bool> {
 pub async fn status(home: &Path) -> Result<Value> {
     let installation = Installation::load(home)?;
     let Some(record) = state::record(home, &installation.id)? else {
-        return Ok(json!({"state":"stopped","url":null}));
+        return Ok(json!({"state":"stopped","url":null,"listen":null}));
     };
     let healthy = health(&record).await.unwrap_or(false);
-    Ok(
-        json!({"state":if healthy {"running"} else {"unresponsive"},"url":(record.port != 0).then(|| record.url())}),
-    )
+    let started = record.port != 0;
+    Ok(json!({"state":if healthy {"running"} else {"unresponsive"},
+        "url":started.then(|| record.url()),"listen":started.then(|| record.listen())}))
 }
 
 pub async fn stop(home: &Path) -> Result<Value> {

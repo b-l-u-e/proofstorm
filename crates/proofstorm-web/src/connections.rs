@@ -7,7 +7,6 @@ use wasm_bindgen::{JsCast, closure::Closure};
 #[derive(Clone, Copy)]
 struct Connections {
     views: RwSignal<Vec<View>>,
-    token: RwSignal<String>,
     online: RwSignal<bool>,
     available: RwSignal<bool>,
     denied: RwSignal<bool>,
@@ -16,19 +15,12 @@ struct Connections {
 pub fn provide_connections() {
     let state = Connections {
         views: RwSignal::new(Vec::new()),
-        token: RwSignal::new(String::new()),
         online: RwSignal::new(false),
         available: RwSignal::new(false),
         denied: RwSignal::new(false),
     };
     provide_context(state);
-    let stream = StoredValue::new_local(
-        None::<(
-            web_sys::EventSource,
-            Closure<dyn FnMut(web_sys::MessageEvent)>,
-            Closure<dyn FnMut(web_sys::Event)>,
-        )>,
-    );
+    let stream: Stream = StoredValue::new_local(None);
     on_cleanup(move || {
         stream.with_value(|stream| {
             if let Some((source, _, _)) = stream {
@@ -36,50 +28,55 @@ pub fn provide_connections() {
             }
         });
     });
-    spawn_local(async move {
-        let Ok(response) = Request::get("/v1/gui/context").send().await else {
-            return;
-        };
-        if !response.ok() {
-            return;
+    // Connections open on the machine running Proofstorm, for its browser. The
+    // launcher's context check says which browser this is; start once it does.
+    let local = crate::gui::local();
+    Effect::new(move |started: Option<bool>| {
+        let started = started.unwrap_or(false);
+        if started || local.get() != Some(true) {
+            return started;
         }
-        let Ok(context) = response.json::<Value>().await else {
-            return;
-        };
-        if context["managed"] != true {
-            return;
-        }
-        state.available.set(true);
-        state
-            .token
-            .set(context["csrf"].as_str().unwrap_or_default().into());
-        if let Ok(response) = Request::get("/v1/gui/connections").send().await {
-            if response.status() == 403 {
-                state.denied.set(true);
-                return;
-            }
-        }
-        let Ok(source) = web_sys::EventSource::new("/v1/gui/connections/events") else {
-            return;
-        };
-        let message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-            move |event: web_sys::MessageEvent| {
-                if let Some(data) = event
-                    .data()
-                    .as_string()
-                    .and_then(|s| serde_json::from_str::<Vec<View>>(&s).ok())
-                {
-                    state.views.set(data);
-                    state.online.set(true);
-                }
-            },
-        );
-        let error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| state.online.set(false));
-        let _ = source
-            .add_event_listener_with_callback("connections", message.as_ref().unchecked_ref());
-        source.set_onerror(Some(error.as_ref().unchecked_ref()));
-        stream.set_value(Some((source, message, error)));
+        spawn_local(connect(state, stream));
+        true
     });
+}
+
+type Stream = StoredValue<
+    Option<(
+        web_sys::EventSource,
+        Closure<dyn FnMut(web_sys::MessageEvent)>,
+        Closure<dyn FnMut(web_sys::Event)>,
+    )>,
+    LocalStorage,
+>;
+
+async fn connect(state: Connections, stream: Stream) {
+    state.available.set(true);
+    if let Ok(response) = Request::get("/v1/gui/connections").send().await
+        && response.status() == 403
+    {
+        state.denied.set(true);
+        return;
+    }
+    let Ok(source) = web_sys::EventSource::new("/v1/gui/connections/events") else {
+        return;
+    };
+    let message =
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+            if let Some(data) = event
+                .data()
+                .as_string()
+                .and_then(|s| serde_json::from_str::<Vec<View>>(&s).ok())
+            {
+                state.views.set(data);
+                state.online.set(true);
+            }
+        });
+    let error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| state.online.set(false));
+    let _ =
+        source.add_event_listener_with_callback("connections", message.as_ref().unchecked_ref());
+    source.set_onerror(Some(error.as_ref().unchecked_ref()));
+    stream.set_value(Some((source, message, error)));
 }
 
 fn current(state: Connections, cell: &str, incarnation: &str, component: &str) -> Option<View> {
@@ -123,12 +120,11 @@ pub fn summary(
     })
 }
 
-async fn action(path: &str, token: &str, body: Value) -> Result<(), String> {
+async fn action(path: &str, body: Value) -> Result<(), String> {
     let controller = web_sys::AbortController::new().map_err(|_| "Browser request unavailable")?;
     let abort = controller.clone();
     let _timeout = gloo_timers::callback::Timeout::new(20_000, move || abort.abort());
     let response = Request::post(path)
-        .header("X-Proofstorm-Session", token)
         .abort_signal(Some(&controller.signal()))
         .json(&body)
         .map_err(|e| e.to_string())?
@@ -187,7 +183,7 @@ pub fn MintConnection(cell: String, incarnation: String, component: String) -> i
     };
     view! {
         <div class="mint-local-connection">
-            <Show when=move ||state.available.get() fallback=||view!{<p>"Open this cell with storm gui to connect locally."</p>}>
+            <Show when=move ||state.available.get() fallback=||view!{<p>"Connect locally from a browser on the machine running Proofstorm, at localhost."</p>}>
                 <Show when=move ||!state.online.get()><p role="status">{move ||if state.denied.get(){"Local connection access is not enabled for this developer."}else{"Connection status unavailable. Reconnecting…"}}</p></Show>
                 <div class="connection-url-reveal" class:visible=connected aria-hidden=move ||(!connected()).to_string()>
                     <div class="connection-url-clip">
@@ -230,7 +226,7 @@ pub fn MintConnection(cell: String, incarnation: String, component: String) -> i
                         let body = if closing { json!({"id":view.get().map(|v|v.id)}) } else {request.get_value()};
                         busy.set(true); error.set(None); copied.set(false);
                         spawn_local(async move {
-                            let result = action(if closing {"/v1/gui/connections/close"} else {"/v1/gui/connections/open"}, &state.token.get_untracked(), body).await;
+                            let result = action(if closing {"/v1/gui/connections/close"} else {"/v1/gui/connections/open"}, body).await;
                             let _ = error.try_set(result.err()); let _ = busy.try_set(false);
                         });
                     }><span class="connection-spinner" aria-hidden="true"></span><span>{move ||

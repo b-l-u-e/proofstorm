@@ -128,6 +128,7 @@ pub enum Action {
     },
     GuiStart {
         allow_development: bool,
+        listen: Option<std::net::SocketAddr>,
     },
     GuiStatus,
     Version {

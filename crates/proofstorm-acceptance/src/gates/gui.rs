@@ -9,13 +9,7 @@ use std::{
     process::Command,
 };
 
-fn api(
-    record: &Value,
-    path: &str,
-    body: Option<&Value>,
-    auth: bool,
-    extra: &[&str],
-) -> Result<(u16, Vec<u8>)> {
+fn api(record: &Value, path: &str, body: Option<&Value>, extra: &[&str]) -> Result<(u16, Vec<u8>)> {
     let mut command = Command::new("curl");
     command.args([
         "-q",
@@ -28,15 +22,6 @@ fn api(
         "--write-out",
         "\n%{http_code}",
     ]);
-    if auth {
-        command.args([
-            "-H",
-            &format!(
-                "Authorization: Bearer {}",
-                record["token"].as_str().context("GUI token missing")?
-            ),
-        ]);
-    }
     for header in extra {
         command.args(["-H", header]);
     }
@@ -67,7 +52,7 @@ pub fn run(context: &GateContext) -> Result<()> {
     let path = context.installation.home.join("gui-process.json");
     ensure!(!path.exists(), "gate requires its owned GUI to be stopped");
     let before = super::onboarding::runtime(context)?;
-    eprintln!("Checking GUI HTTP, authentication, and reuse...");
+    eprintln!("Checking GUI HTTP, the viewer for any host, local-only actions, and reuse...");
     let outcome = (|| -> Result<()> {
         let project = tempfile::Builder::new()
             .prefix("gui project with spaces ")
@@ -99,7 +84,7 @@ pub fn run(context: &GateContext) -> Result<()> {
             !project.join(".codex").exists(),
             "opening GUI attached an agent"
         );
-        let (status, html) = api(&record, "/", None, false, &[])?;
+        let (status, html) = api(&record, "/", None, &[])?;
         ensure!(
             status == 200
                 && String::from_utf8_lossy(&html)
@@ -108,32 +93,55 @@ pub fn run(context: &GateContext) -> Result<()> {
             "embedded UI not served"
         );
         ensure!(
-            api(&record, "/v1/environment", None, false, &[])?.0 == 401,
-            "anonymous API accepted"
+            first["listen"]
+                .as_str()
+                .is_some_and(|listen| listen.starts_with("127.0.0.1:")),
+            "GUI does not listen on this machine only by default"
+        );
+        // No sign-in: any name a browser used reaches the viewer.
+        let elsewhere = "Host: proofstorm.example";
+        for extra in [&[][..], &[elsewhere][..]] {
+            ensure!(
+                api(&record, "/v1/environment", None, extra)?.0 == 200,
+                "viewer refused {extra:?}"
+            );
+        }
+        ensure!(
+            api(&record, "/v1/gui/context", None, &[elsewhere])?.0 == 403,
+            "another machine's browser learned about this one"
         );
         let action = json!({"project":project});
+        let bearer = format!(
+            "Authorization: Bearer {}",
+            record["token"].as_str().context("GUI token missing")?
+        );
         ensure!(
-            api(&record, "/v1/gui/open", Some(&action), false, &[])?.0 == 403,
-            "anonymous launch accepted"
+            api(&record, "/v1/gui/open", Some(&action), &[])?.0 == 403,
+            "launch without a browser origin accepted"
         );
         ensure!(
             api(
                 &record,
                 "/v1/gui/open",
                 Some(&action),
-                true,
-                &["Origin: https://evil.invalid"]
+                &[elsewhere, "Origin: http://proofstorm.example"]
+            )?
+            .0 == 403,
+            "launch from another machine's name accepted"
+        );
+        ensure!(
+            api(
+                &record,
+                "/v1/gui/open",
+                Some(&action),
+                &[&bearer, "Origin: https://evil.invalid"]
             )?
             .0 == 403,
             "foreign origin accepted"
         );
         ensure!(
-            api(&record, "/v1/environment", None, true, &[])?.0 == 200,
-            "authenticated environment failed"
-        );
-        ensure!(
-            api(&record, "/v1/gui/context", None, true, &[])?.0 == 200,
-            "GUI context failed"
+            api(&record, "/v1/gui/context", None, &[])?.0 == 200,
+            "GUI context failed for a local browser"
         );
         let stopped = context.cli(&["gui", "stop"])?;
         ensure!(
@@ -165,21 +173,44 @@ pub fn run(context: &GateContext) -> Result<()> {
             record["token"].as_str().unwrap()
         );
         ensure!(
-            api(&fresh, "/v1/environment", None, false, &[&old_auth])?.0 == 401,
-            "old GUI session accepted"
+            api(&fresh, "/v1/gui/health", None, &[&old_auth])?.0 == 404,
+            "old GUI token accepted"
+        );
+        eprintln!("Checking a chosen listen address is kept...");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port();
+        let listen = format!("127.0.0.1:{port}");
+        let moved = context.cli(&["gui", "start", "--allow-development", "--listen", &listen])?;
+        ensure!(
+            moved["reused_server"] == false && moved["listen"] == listen.as_str(),
+            "GUI did not move to the chosen address"
+        );
+        context.cli(&["gui", "stop"])?;
+        ensure!(
+            context.cli(&["gui", "start", "--allow-development"])?["listen"] == listen.as_str(),
+            "chosen address not kept"
         );
         Ok(())
     })();
     let stopped = context.cli(&["gui", "stop"]);
+    // Later gates start the GUI on the default address.
+    let forgotten = fs::remove_file(context.installation.home.join("gui-settings.json"));
     stopped?;
     outcome?;
+    if let Err(error) = forgotten {
+        ensure!(
+            error.kind() == std::io::ErrorKind::NotFound,
+            "chosen GUI address not removed: {error}"
+        );
+    }
     ensure!(
         before == super::onboarding::runtime(context)?,
         "GUI changed controller/cell workloads"
     );
     context.record(
         "gui.json",
-        &json!({"passed":true,"http_and_lifecycle":true,"session_rotation":true,
+        &json!({"passed":true,"http_and_lifecycle":true,"session_rotation":true,"viewer_any_host":true,"actions_local_only":true,"listen_kept":true,
         "browser_visual_test":"not_run","native_app_launch":"not_run","model_tool_call":false}),
     )
 }

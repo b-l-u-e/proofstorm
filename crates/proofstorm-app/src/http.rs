@@ -1,4 +1,5 @@
-//! Local, read-only HTTP transport. Uses the same workspace/principal as the CLI.
+//! Read-only HTTP transport for any host that reaches it. Uses the same
+//! workspace/principal as the CLI; the caller chooses where it listens.
 use crate::{Error, cell::Cells};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
@@ -17,7 +18,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{convert::Infallible, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet};
 
-/// Serve an already-bound loopback listener, also used by transport contract tests.
+/// Serve an already-bound listener, also used by transport contract tests.
 pub async fn serve_listener(cells: Cells, listener: TcpListener) -> Result<(), Error> {
     serve_inner(cells, listener, None).await
 }
@@ -35,15 +36,6 @@ async fn serve_inner(
     listener: TcpListener,
     managed: Option<Arc<crate::gui::Session>>,
 ) -> Result<(), Error> {
-    let address = listener
-        .local_addr()
-        .map_err(|e| Error::failure(e.to_string(), None))?;
-    if !address.ip().is_loopback() {
-        return Err(Error::problem(
-            "loopback_required",
-            "the environment API only serves local loopback addresses",
-        ));
-    }
     let connections = crate::gui::connections::Connections::new();
     let observer = crate::observer::Observer::start(cells.clone());
     let events = crate::events::Events::start(cells.clone(), observer.status.clone());
@@ -55,7 +47,7 @@ async fn serve_inner(
             _=tokio::signal::ctrl_c()=>{ connections.shutdown().await; return Ok(()); },
             ()=async { if let Some(session)=&managed { session.shutdown.notified().await; } else { std::future::pending::<()>().await; } }=>{ connections.shutdown().await; return Ok(()); },
             accepted=listener.accept(),if tasks.len()<16=> {
-                let (socket,_)=accepted.map_err(|e|Error::failure(e.to_string(),None))?;
+                let (socket,peer)=accepted.map_err(|e|Error::failure(e.to_string(),None))?;
                 let cells=cells.clone();
                 let status=observer.status.clone();
                 let events=events.receiver.clone();
@@ -68,10 +60,15 @@ async fn serve_inner(
                         let (cells,status,events,telemetry,streams,managed)=(cells.clone(),status.clone(),events.clone(),telemetry.clone(),streams.clone(),managed.clone());
                         let connections=connections.clone();
                         async move {
+                            if from_other_site(request.headers()) {
+                                let mut response=error(StatusCode::FORBIDDEN,"other_site");
+                                if managed.is_some() { crate::gui::transport::secure(&mut response); }
+                                return Ok::<_,Infallible>(response);
+                            }
                             if let Some(session)=&managed {
-                                if let Some(mut response)=crate::gui::transport::route(&mut request,session.clone(),cells.clone(),connections).await {
+                                if let Some(mut response)=crate::gui::transport::route(&mut request,peer,session.clone(),cells.clone(),connections).await {
                                     crate::gui::transport::secure(&mut response);
-                                    return Ok::<_,Infallible>(response);
+                                    return Ok(response);
                                 }
                                 if request.method() == hyper::Method::GET && !request.uri().path().starts_with("/v1/")
                                     && let Some(root) = &session.web_dist {
@@ -92,6 +89,29 @@ async fn serve_inner(
         }
     }
 }
+/// A request another site's page sent: an Origin that isn't the host the
+/// browser asked for, or a cross-site fetch. Every route refuses these, so
+/// no other site can send requests here.
+pub(crate) fn from_other_site(headers: &hyper::HeaderMap) -> bool {
+    let host = headers
+        .get("host")
+        .and_then(|host| host.to_str().ok())
+        .unwrap_or("");
+    let foreign_origin = headers.get_all("origin").iter().any(|origin| {
+        host.is_empty()
+            || origin.to_str().ok().and_then(|origin| {
+                origin
+                    .strip_prefix("http://")
+                    .or_else(|| origin.strip_prefix("https://"))
+            }) != Some(host)
+    });
+    foreign_origin
+        || matches!(
+            headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+            Some("cross-site" | "same-site")
+        )
+}
+
 async fn handle(
     cells: Cells,
     observer: Arc<RwLock<ObserverStatus>>,
@@ -100,23 +120,6 @@ async fn handle(
     streams: Arc<Semaphore>,
     request: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<hyper::http::uri::Authority>().ok());
-    let local_host = host
-        .as_ref()
-        .is_some_and(|h| matches!(h.host(), "127.0.0.1" | "localhost" | "[::1]"));
-    let same_origin = request.headers().get("origin").is_none_or(|origin| {
-        origin.to_str().is_ok_and(|origin| {
-            host.as_ref()
-                .is_some_and(|host| origin == format!("http://{host}"))
-        })
-    });
-    if !same_origin || !local_host {
-        return Ok(error(StatusCode::FORBIDDEN, "local_clients_only"));
-    }
     if request.method() != hyper::Method::GET {
         return Ok(error(StatusCode::METHOD_NOT_ALLOWED, "read_only"));
     }

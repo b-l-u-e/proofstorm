@@ -111,6 +111,7 @@ async fn status_does_not_create_locks_or_remove_stale_records() {
         executable: "/fixture/bin/proofstorm".into(),
         build_sha256: None,
         pid: 0,
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: 0,
     };
     state::save(&installation.home.join(RECORD), &record).unwrap();
@@ -152,6 +153,7 @@ fn private_records_and_lifetime_leases_refuse_foreign_state() {
         executable: "/fixture/bin/proofstorm".into(),
         build_sha256: None,
         pid: 1,
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: 12345,
     };
     state::save(&root.path().join(RECORD), &record).unwrap();
@@ -195,6 +197,7 @@ async fn stop_confirms_owned_exit_when_the_last_http_response_is_lost() {
         executable: "/fixture/bin/proofstorm".into(),
         build_sha256: None,
         pid: std::process::id(),
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: listener.local_addr().unwrap().port(),
     };
     state::save(&installation.home.join(RECORD), &record).unwrap();
@@ -229,32 +232,74 @@ async fn stop_confirms_owned_exit_when_the_last_http_response_is_lost() {
 }
 
 #[test]
-fn cookies_and_csrf_are_separate_from_cli_bearer_authority() {
+fn actions_need_the_cli_token_or_a_browser_on_this_machine_at_localhost() {
     let mut headers = hyper::HeaderMap::new();
-    assert_eq!(
-        transport::authorized(&headers, "secret", "owned"),
-        (false, false, false)
-    );
-    headers.insert("cookie", "unrelated=secret; owned=wrong".parse().unwrap());
-    assert_eq!(
-        transport::authorized(&headers, "secret", "owned"),
-        (false, false, false)
-    );
-    headers.insert("cookie", "unrelated=other; owned=secret".parse().unwrap());
-    assert_eq!(
-        transport::authorized(&headers, "secret", "owned"),
-        (false, true, false)
-    );
-    headers.insert("x-proofstorm-session", "secret".parse().unwrap());
-    assert_eq!(
-        transport::authorized(&headers, "secret", "owned"),
-        (false, true, true)
-    );
+    assert!(!transport::bearer(&headers, "secret"));
+    headers.insert("authorization", "Bearer wrong".parse().unwrap());
+    assert!(!transport::bearer(&headers, "secret"));
     headers.insert("authorization", "Bearer secret".parse().unwrap());
-    assert_eq!(
-        transport::authorized(&headers, "secret", "owned"),
-        (true, true, true)
-    );
+    assert!(transport::bearer(&headers, "secret"));
+
+    let here: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let mapped: std::net::SocketAddr = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+    let elsewhere: std::net::SocketAddr = "192.0.2.7:50000".parse().unwrap();
+    let with_host = |host: &str| {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("host", host.parse().unwrap());
+        headers
+    };
+    for host in [
+        "localhost:7867",
+        "LOCALHOST:7867",
+        "127.0.0.1:7867",
+        "127.0.0.2:7867",
+        "[::1]:7867",
+    ] {
+        assert!(transport::local(&with_host(host), here), "{host}");
+        assert!(transport::local(&with_host(host), mapped), "{host}");
+        // Another machine can send any Host header.
+        assert!(!transport::local(&with_host(host), elsewhere), "{host}");
+    }
+    for host in [
+        "",
+        "proofnode.lab:7867",
+        "192.0.2.1:7867",
+        "localhost.evil.example",
+        "0.0.0.0:7867",
+    ] {
+        assert!(!transport::local(&with_host(host), here), "{host}");
+    }
+    // A proxy on this machine forwards other machines' browsers.
+    for header in [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+    ] {
+        let mut proxied = with_host("127.0.0.1:7867");
+        proxied.insert(header, "192.0.2.7".parse().unwrap());
+        assert!(!transport::local(&proxied, here), "{header}");
+    }
+
+    let mut origin = with_host("proofnode.lab:7867");
+    assert!(!crate::http::from_other_site(&origin));
+    for (value, other) in [
+        ("http://proofnode.lab:7867", false),
+        ("https://proofnode.lab:7867", false),
+        ("http://proofnode.lab", true),
+        ("https://evil.example", true),
+        ("null", true),
+    ] {
+        origin.insert("origin", value.parse().unwrap());
+        assert_eq!(crate::http::from_other_site(&origin), other, "{value}");
+    }
+    // Every Origin counts, and cross-site fetches are refused even without one.
+    origin.insert("origin", "http://proofnode.lab:7867".parse().unwrap());
+    origin.append("origin", "https://evil.example".parse().unwrap());
+    assert!(crate::http::from_other_site(&origin));
+    let mut fetch = with_host("proofnode.lab:7867");
+    fetch.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert!(crate::http::from_other_site(&fetch));
 }
 
 async fn transport_fixture() -> (
@@ -274,6 +319,7 @@ async fn transport_fixture() -> (
         executable: "/fixture/bin/proofstorm".into(),
         build_sha256: None,
         pid: std::process::id(),
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: listener.local_addr().unwrap().port(),
     };
     let session = std::sync::Arc::new(Session::new(
@@ -308,7 +354,7 @@ async fn transport_fixture() -> (
     let state = session.clone();
     let task = tokio::spawn(async move {
         loop {
-            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, peer) = listener.accept().await.unwrap();
             let state = state.clone();
             let cells = cells.clone();
             let connections = connections.clone();
@@ -317,9 +363,16 @@ async fn transport_fixture() -> (
                     let state = state.clone();
                     let cells = cells.clone();
                     let connections = connections.clone();
+                    // The same order as the server loop in http.rs.
                     async move {
-                        Ok::<_, std::convert::Infallible>(
-                            transport::route(&mut request, state, cells, connections)
+                        if crate::http::from_other_site(request.headers()) {
+                            return Ok::<_, std::convert::Infallible>(crate::http::json(
+                                hyper::StatusCode::FORBIDDEN,
+                                &json!({"error":{"code":"other_site"}}),
+                            ));
+                        }
+                        Ok(
+                            transport::route(&mut request, peer, state, cells, connections)
                                 .await
                                 .unwrap_or_else(|| {
                                     crate::http::json(
@@ -342,23 +395,41 @@ async fn transport_fixture() -> (
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
-    reason = "exercise the full browser authentication boundary with real HTTP requests"
+    reason = "exercise the whole browser boundary with real HTTP requests"
 )]
-async fn transport_blocks_unauthenticated_cross_origin_and_untyped_writes() {
+async fn any_host_gets_the_viewer_but_only_a_local_browser_runs_actions() {
     let (root, session, task) = transport_fixture().await;
     let client = client().unwrap();
     let base = session.record.url();
     let origin = base.clone();
     let token = &session.record.token;
-    assert_eq!(
-        client
-            .get(format!("{base}/v1/environment"))
+    let elsewhere = "proofnode.lab:7867";
+    // No sign-in: views reach the shared read handler by any name.
+    for host in [None, Some(elsewhere)] {
+        let mut request = client.get(format!("{base}/v1/environment"));
+        if let Some(host) = host {
+            request = request.header("Host", host);
+        }
+        assert_eq!(
+            request.send().await.unwrap().json::<Value>().await.unwrap(),
+            json!({"read_only":true})
+        );
+    }
+    // Another machine learns nothing about this one and gets no launcher.
+    for path in [
+        "/v1/gui/context",
+        "/v1/gui/activation",
+        "/v1/gui/connections",
+        "/v1/gui/connections/events",
+    ] {
+        let remote = client
+            .get(format!("{base}{path}"))
+            .header("Host", elsewhere)
             .send()
             .await
-            .unwrap()
-            .status(),
-        401
-    );
+            .unwrap();
+        assert_eq!(remote.status(), 403, "{path}");
+    }
     let health = client
         .get(format!("{base}/v1/gui/health"))
         .bearer_auth(token)
@@ -369,56 +440,52 @@ async fn transport_blocks_unauthenticated_cross_origin_and_untyped_writes() {
         health.json::<Value>().await.unwrap(),
         session.record.health()
     );
-    let exchange = client
-        .post(format!("{base}/v1/gui/session"))
-        .header("Origin", &origin)
-        .header("X-Proofstorm-Session", token)
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exchange.status(), 200);
-    let cookie = exchange.headers()["set-cookie"].to_str().unwrap();
-    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-    let cookie = cookie.split(';').next().unwrap();
     assert_eq!(
         client
-            .get(format!("{base}/v1/environment"))
-            .header("Cookie", cookie)
+            .get(format!("{base}/v1/gui/health"))
             .send()
             .await
             .unwrap()
             .status(),
-        200
+        404
     );
     let command = || {
         client
             .post(format!("{base}/v1/gui/open"))
-            .header("Cookie", cookie)
             .json(&json!({"project":root.path()}))
     };
-    assert_eq!(
-        command()
-            .header("Origin", &origin)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    assert_eq!(
-        command()
-            .header("X-Proofstorm-Session", token)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
+    // Without Origin: a form or a client that isn't a browser page.
+    assert_eq!(command().send().await.unwrap().status(), 403);
     assert_eq!(
         command()
             .header("Origin", "https://evil.invalid")
-            .header("X-Proofstorm-Session", token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for (name, value) in [
+        ("Sec-Fetch-Site", "cross-site"),
+        ("X-Forwarded-For", "192.0.2.7"),
+    ] {
+        assert_eq!(
+            command()
+                .header("Origin", &origin)
+                .header(name, value)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "{name}"
+        );
+    }
+    // Another machine's name, even with its own matching origin.
+    assert_eq!(
+        command()
+            .header("Host", elsewhere)
+            .header("Origin", format!("http://{elsewhere}"))
             .send()
             .await
             .unwrap()
@@ -426,21 +493,10 @@ async fn transport_blocks_unauthenticated_cross_origin_and_untyped_writes() {
         403
     );
     assert_eq!(
-        command()
+        client
+            .put(format!("{base}/v1/gui/open"))
             .header("Origin", &origin)
-            .header("X-Proofstorm-Session", token)
-            .header("Host", "localhost:1")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
-    );
-    assert_eq!(
-        command()
-            .header("Origin", &origin)
-            .header("X-Proofstorm-Session", token)
-            .header("Sec-Fetch-Site", "cross-site")
+            .json(&json!({"project":root.path()}))
             .send()
             .await
             .unwrap()
@@ -450,11 +506,23 @@ async fn transport_blocks_unauthenticated_cross_origin_and_untyped_writes() {
     let browser = |path: &str| {
         client
             .post(format!("{base}{path}"))
-            .header("Cookie", cookie)
             .header("Origin", &origin)
-            .header("X-Proofstorm-Session", token)
     };
-    // Native UI is user-triggered and shares the exact authentication boundary.
+    // The same request by localhost is a local browser too.
+    let localhost = format!("localhost:{}", session.record.port);
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/gui/open"))
+            .header("Host", &localhost)
+            .header("Origin", format!("http://{localhost}"))
+            .json(&json!({"project":root.path(),"command":"anything"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    // Native UI is user-triggered and shares the same local-browser rule.
     // Invalid inputs must fail before opening any OS window in this test.
     assert_eq!(
         client
@@ -623,7 +691,7 @@ fn startup_progress_only_relays_complete_known_status_lines() {
 }
 
 #[test]
-fn sign_in_links_roundtrip_project_paths_and_keep_credentials_in_the_fragment() {
+fn project_links_roundtrip_paths_and_carry_no_credentials() {
     let record = Record {
         format_version: 1,
         installation_id: "fixture".into(),
@@ -632,16 +700,55 @@ fn sign_in_links_roundtrip_project_paths_and_keep_credentials_in_the_fragment() 
         executable: "/fixture".into(),
         build_sha256: None,
         pid: 1,
+        address: std::net::Ipv4Addr::LOCALHOST.into(),
         port: 1234,
     };
     let project = Path::new("/tmp/project with spaces & # ü");
-    let link = sign_in_url(&record, project).unwrap();
+    let link = project_url(&record, project).unwrap();
     let (base, fragment) = link.split_once('#').unwrap();
     assert_eq!(base, "http://127.0.0.1:1234/");
     let parameters: std::collections::BTreeMap<String, String> =
         serde_urlencoded::from_str(fragment).unwrap();
-    assert_eq!(parameters["session"], record.token);
+    assert_eq!(parameters.len(), 1);
     assert_eq!(parameters["project"], project.to_str().unwrap());
+    assert!(!link.contains(&record.token));
+    // This machine reaches a GUI on every address through loopback.
+    for (address, url) in [
+        ("0.0.0.0", "http://127.0.0.1:1234"),
+        ("::", "http://[::1]:1234"),
+        ("192.0.2.7", "http://192.0.2.7:1234"),
+    ] {
+        let record = Record {
+            address: address.parse().unwrap(),
+            ..record.clone()
+        };
+        assert_eq!(record.url(), url);
+    }
+    // A record from an earlier release has no address; it listened on loopback.
+    let mut earlier = serde_json::to_value(&record).unwrap();
+    earlier.as_object_mut().unwrap().remove("address");
+    let earlier: Record = serde_json::from_value(earlier).unwrap();
+    assert_eq!(earlier.listen().to_string(), "127.0.0.1:1234");
+}
+
+#[test]
+fn a_chosen_listen_address_is_kept_privately_and_a_broken_file_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(state::chosen_listen(home.path()).unwrap(), None);
+    let chosen = "0.0.0.0:8080".parse().unwrap();
+    state::choose_listen(home.path(), chosen).unwrap();
+    assert_eq!(state::chosen_listen(home.path()).unwrap(), Some(chosen));
+    std::fs::write(
+        home.path().join(state::SETTINGS),
+        b"{\"listen\":\"nowhere\"}",
+    )
+    .unwrap();
+    assert!(
+        state::chosen_listen(home.path())
+            .unwrap_err()
+            .to_string()
+            .contains("gui start --listen")
+    );
 }
 
 async fn serve_gui_lifecycle(
@@ -695,7 +802,13 @@ async fn serve_gui_lifecycle(
 #[tokio::test]
 async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are_preserved() {
     use std::os::unix::fs::PermissionsExt;
-    for (old, busy) in [(false, false), (true, false), (true, true)] {
+    for (old, busy, moved) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let restarts = old || moved;
         let root = tempfile::tempdir().unwrap();
         let installation = Installation::initialize(&root.path().join("home"), None, None).unwrap();
         let executable = root.path().join("replacement");
@@ -722,6 +835,7 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
             executable,
             build_sha256: Some(if old { "c" } else { "a" }.repeat(64)),
             pid: std::process::id(),
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
             port: listener.local_addr().unwrap().port(),
         };
         state::save(&verified.installation.home.join(RECORD), &record).unwrap();
@@ -731,19 +845,26 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
             state::lease(&verified.installation.home, "gui-control-lock.sqlite3").unwrap();
         let owned = record.clone();
         let server = tokio::spawn(async move {
-            serve_gui_lifecycle(listener, owned, old, busy).await;
+            serve_gui_lifecycle(listener, owned, restarts, busy).await;
             lifetime
         });
         // In the replacement case, release the lifetime lease when stop completes.
         let releaser = tokio::spawn(async move {
             let lease = server.await.unwrap();
-            if old && !busy {
+            if restarts && !busy {
                 drop(lease);
                 None
             } else {
                 Some(lease)
             }
         });
+        // Choosing the address it already has keeps the GUI.
+        let chosen = if moved {
+            "127.0.0.1:1".parse().unwrap()
+        } else {
+            record.listen()
+        };
+        state::choose_listen(&verified.installation.home, chosen).unwrap();
         let result =
             tokio::time::timeout(Duration::from_secs(5), ensure_service(&verified, &|_| {}))
                 .await
@@ -751,7 +872,7 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
         let _lease = releaser.await.unwrap();
         let current =
             state::record(&verified.installation.home, &verified.installation.id).unwrap();
-        if !old {
+        if !restarts {
             assert!(result.unwrap().1);
             assert_eq!(current.unwrap().instance, record.instance);
         } else if busy {
@@ -771,21 +892,10 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
 }
 
 #[tokio::test]
-async fn mint_connections_require_authenticated_same_origin_typed_requests() {
+async fn mint_connections_are_local_and_typed() {
     let (_root, session, task) = transport_fixture().await;
     let client = client().unwrap();
     let url = session.record.url();
-    for path in ["/v1/gui/connections", "/v1/gui/connections/events"] {
-        assert_eq!(
-            client
-                .get(format!("{url}{path}"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            401
-        );
-    }
     for path in ["open", "close"] {
         let endpoint = format!("{url}/v1/gui/connections/{path}");
         assert_eq!(
@@ -832,7 +942,6 @@ async fn mint_connections_require_authenticated_same_origin_typed_requests() {
     assert_eq!(closed.status(), 200);
     let snapshot = client
         .get(format!("{url}/v1/gui/connections"))
-        .header("authorization", format!("Bearer {}", session.record.token))
         .send()
         .await
         .unwrap()

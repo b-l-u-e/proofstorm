@@ -760,6 +760,7 @@ async fn http_matches_shared_contract_and_refuses_writes_foreign_origins_and_rev
             .status(),
         403
     );
+    // Views serve any host name: whoever runs the server chooses who reaches it.
     assert_eq!(
         client
             .get(&url)
@@ -768,7 +769,7 @@ async fn http_matches_shared_contract_and_refuses_writes_foreign_origins_and_rev
             .await
             .unwrap()
             .status(),
-        403
+        200
     );
     assert_eq!(
         client

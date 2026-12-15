@@ -75,8 +75,20 @@ fn gui_has_explicit_lifecycle_and_project_scope() {
     assert!(parse(&["gui", "--project", "/one", "link", "--project", "/two"]).is_err());
     assert!(matches!(
         parse(&["gui", "start"]).unwrap(),
-        Action::GuiStart { .. }
+        Action::GuiStart { listen: None, .. }
     ));
+    assert!(matches!(
+        parse(&["gui", "start", "--listen", "0.0.0.0:8080"]).unwrap(),
+        Action::GuiStart { listen: Some(listen), .. } if listen.to_string() == "0.0.0.0:8080"
+    ));
+    assert!(matches!(
+        parse(&["gui", "start", "--listen", "[::]:8080"]).unwrap(),
+        Action::GuiStart { listen: Some(listen), .. } if listen.ip().is_unspecified()
+    ));
+    // A host name would need a lookup; the listen address is an IP and a port.
+    assert!(parse(&["gui", "start", "--listen", "localhost:8080"]).is_err());
+    assert!(parse(&["gui", "start", "--listen", "0.0.0.0"]).is_err());
+    assert!(parse(&["gui", "open", "--listen", "0.0.0.0:8080"]).is_err());
     assert!(matches!(parse(&["gui", "stop"]).unwrap(), Action::Stop));
     assert!(matches!(
         parse(&["gui", "status"]).unwrap(),

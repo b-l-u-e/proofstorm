@@ -56,9 +56,6 @@ impl Session {
             }),
         }
     }
-    pub(super) fn cookie_name(&self) -> String {
-        format!("proofstorm_gui_{}", self.record.instance)
-    }
     pub(super) fn recent(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.home.join("attachments")) else {
             return Vec::new();
@@ -116,7 +113,7 @@ impl Session {
                 Err(_) => {}
             }
         }
-        json!({"managed":true,"home":self.home,"recent_projects":self.recent(),"csrf":self.record.token,
+        json!({"home":self.home,"recent_projects":self.recent(),
             "runtime_ready":runtime.is_ok(),"runtime_error":runtime.err().map(|e|format!("{e:#}")),
             "codex_available":agents.contains(&crate::harness::Harness::Codex),"agents":agents,"unavailable":unavailable,
             "activation_generation":self.activation.lock().unwrap().generation})
@@ -275,8 +272,22 @@ pub(super) async fn serve(home: &Path, instance: &str, allow_development: bool) 
     let runtime = environment.runtime().await?;
     let cells = Cells::new(store, runtime, DEFAULT_WORKSPACE.into(), "developer".into())
         .with_installation(Some(installation.clone()));
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    record.port = listener.local_addr()?.port();
+    let listener = match state::chosen_listen(&installation.home)? {
+        Some(listen) => tokio::net::TcpListener::bind(listen).await.with_context(|| {
+            format!(
+                "the GUI can't listen on {listen}; another program may hold it. Choose another address with {} gui start --listen ADDRESS:PORT",
+                crate::command_name()
+            )
+        })?,
+        // The usual port may be held by another installation's GUI.
+        None => match tokio::net::TcpListener::bind(state::DEFAULT_LISTEN).await {
+            Ok(listener) => listener,
+            Err(_) => tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?,
+        },
+    };
+    let address = listener.local_addr()?;
+    record.address = address.ip();
+    record.port = address.port();
     record.pid = std::process::id();
     state::save(&installation.home.join(RECORD), &record)?;
     let mut session = Session::new(
