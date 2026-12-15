@@ -299,20 +299,26 @@ pub(crate) fn check_verified_runtime(
     healthy(installation, &controller)
 }
 
-/// The command that replaces cells an earlier release saved. Doctor's output
-/// and update's advice look for it in the refusal below.
-pub const RECREATE: &str = "setup --recreate";
+/// Cells an earlier release saved, which this release can't read.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the saved cells are from an earlier release, and this release can't read them; run {0} setup --recreate, which deletes all cells"
+)]
+pub struct EarlierCells(&'static str);
 
-/// Whether this release can read the cells saved in `home`, and whether any
-/// are saved. Setup and doctor share it, and update reads doctor's answer
-/// (PS-72, PS-73); it never creates or changes the store.
+/// Doctor's code for [`EarlierCells`]. An update reads it from the next
+/// release's doctor, so it never changes; the wording may.
+pub const EARLIER_RELEASE: &str = "earlier_release";
+
+/// Whether this release can read the cells saved in `home`, and whether a
+/// store exists yet. Setup and doctor share it, and update reads doctor's
+/// answer (PS-72, PS-73); it never creates or changes the store.
 pub fn store_readable(home: &Path) -> Result<bool> {
     match proofstorm_store::Store::check(home.join(crate::installation::DATABASE)) {
-        Err(proofstorm_store::StoreError::EarlierRelease) => bail!(
-            "the saved cells are from an earlier release, and this release can't read them; run {} {RECREATE}, which deletes all cells",
-            crate::command_name()
-        ),
-        saved => Ok(saved?),
+        Err(proofstorm_store::StoreError::EarlierRelease) => {
+            Err(EarlierCells(crate::command_name()).into())
+        }
+        exists => Ok(exists?),
     }
 }
 
@@ -322,11 +328,16 @@ pub fn doctor(home: &Path) -> Value {
     let mut checks = Vec::new();
     let mut check = |name: &str, result: Result<Value>| match result {
         Ok(details) => checks.push(json!({"name":name,"ok":true,"details":details})),
-        // The chain keeps what happened apart from why, for people.
-        Err(error) => checks.push(
-            json!({"name":name,"ok":false,"message":format!("{error:#}"),
-            "chain":error.chain().map(ToString::to_string).collect::<Vec<_>>()}),
-        ),
+        // The chain keeps what happened apart from why, for people; a code
+        // is for programs.
+        Err(error) => {
+            let mut failed = json!({"name":name,"ok":false,"message":format!("{error:#}"),
+                "chain":error.chain().map(ToString::to_string).collect::<Vec<_>>()});
+            if error.is::<EarlierCells>() {
+                failed["code"] = EARLIER_RELEASE.into();
+            }
+            checks.push(failed);
+        }
     };
     check("docker", preflight(home));
     check("controller_compatibility", selected_controller(home));
@@ -347,7 +358,7 @@ pub fn doctor(home: &Path) -> Value {
     );
     check(
         "store",
-        store_readable(home).map(|saved| json!({"saved":saved})),
+        store_readable(home).map(|exists| json!({"exists":exists})),
     );
     check(
         "runtime",

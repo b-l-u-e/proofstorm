@@ -420,7 +420,7 @@ async fn a_release_that_cant_read_the_saved_cells_advises_recreating() {
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
     };
-    let earlier = r#"{"ok":false,"checks":[{"name":"tools","ok":false},{"name":"store","ok":false,"message":"the saved cells are from an earlier release, and this release can't read them; run storm setup --recreate, which deletes all cells"}]}"#;
+    let earlier = r#"{"ok":false,"checks":[{"name":"tools","ok":false},{"name":"store","ok":false,"message":"the saved cells are from an earlier release, and this release can't read them; run storm setup --recreate, which deletes all cells","code":"earlier_release"}]}"#;
     doctor(earlier);
     assert!(store_refused(&installation, Some(&home), true).await);
     let actions = follow_ups(&installation, Some(&home), &info, true, true);
@@ -440,6 +440,11 @@ async fn a_release_that_cant_read_the_saved_cells_advises_recreating() {
     doctor(r#"{"ok":false,"checks":[{"name":"tools","ok":false},{"name":"store","ok":true}]}"#);
     assert!(!store_refused(&installation, Some(&home), true).await);
     doctor(r#"{"ok":false,"checks":[{"name":"store","ok":false,"message":"disk I/O error"}]}"#);
+    assert!(!store_refused(&installation, Some(&home), true).await);
+    // The code decides, not the wording.
+    doctor(
+        r#"{"ok":false,"checks":[{"name":"store","ok":false,"message":"run storm setup --recreate"}]}"#,
+    );
     assert!(!store_refused(&installation, Some(&home), true).await);
     doctor(r#"{"ok":true,"checks":[{"name":"runtime","ok":true}]}"#);
     assert!(!store_refused(&installation, Some(&home), true).await);

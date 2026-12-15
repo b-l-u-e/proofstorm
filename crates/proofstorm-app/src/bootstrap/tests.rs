@@ -52,7 +52,12 @@ fn setup_and_doctor_share_one_read_only_store_check() {
     db.execute("ALTER TABLE actions ADD COLUMN experiment_id TEXT", [])
         .unwrap();
     drop(db);
-    let message = format!("{:#}", store_readable(home.path()).unwrap_err());
+    let refused = store_readable(home.path()).unwrap_err();
+    assert!(
+        refused.is::<EarlierCells>(),
+        "doctor marks it {EARLIER_RELEASE}"
+    );
+    let message = format!("{refused:#}");
     assert!(
         message.contains("earlier release")
             && message.contains("setup --recreate")

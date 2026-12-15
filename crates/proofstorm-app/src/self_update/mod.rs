@@ -268,13 +268,12 @@ async fn store_refused(installation: &Managed, home: Option<&Path>, changed: boo
         .and_then(Result::ok)
         .is_some_and(|report| {
             report["checks"].as_array().is_some_and(|checks| {
-                // Only the earlier-release refusal, never an unreadable file.
+                // Only the earlier-release refusal, never an unreadable file;
+                // the code, not the wording, says which.
                 checks.iter().any(|check| {
                     check["name"] == "store"
                         && check["ok"] == false
-                        && check["message"]
-                            .as_str()
-                            .is_some_and(|message| message.contains(crate::bootstrap::RECREATE))
+                        && check["code"] == crate::bootstrap::EARLIER_RELEASE
                 })
             })
         })
