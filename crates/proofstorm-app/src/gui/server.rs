@@ -275,7 +275,7 @@ pub(super) async fn serve(home: &Path, instance: &str, allow_development: bool) 
     let listener = match state::chosen_listen(&installation.home)? {
         Some(listen) => tokio::net::TcpListener::bind(listen).await.with_context(|| {
             format!(
-                "the GUI can't listen on {listen}; another program may hold it. Choose another address with {} gui start --listen ADDRESS:PORT",
+                "the GUI can't listen on {listen}. Choose another address with {} gui start --listen ADDRESS:PORT",
                 crate::command_name()
             )
         })?,

@@ -148,8 +148,16 @@ pub(super) fn chosen_listen(home: &Path) -> Result<Option<SocketAddr>> {
         .transpose()
 }
 
-pub(super) fn choose_listen(home: &Path, listen: SocketAddr) -> Result<()> {
-    save(&home.join(SETTINGS), &Settings { listen })
+/// Keep `listen` for later starts, or forget the choice with `None`.
+pub(super) fn choose_listen(home: &Path, listen: Option<SocketAddr>) -> Result<()> {
+    let path = home.join(SETTINGS);
+    match listen {
+        Some(listen) => save(&path, &Settings { listen }),
+        None => match fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        },
+    }
 }
 
 pub(super) fn remove_owned(home: &Path, expected: &Record) -> Result<()> {

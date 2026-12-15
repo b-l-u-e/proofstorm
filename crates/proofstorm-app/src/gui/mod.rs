@@ -98,10 +98,10 @@ async fn open_inner(
         .transpose()?;
     progress(Detail("Checking existing GUI"));
     let _control = state::lease(&installation.home, "gui-control-lock.sqlite3")?;
-    if let Some(listen) = listen {
-        state::choose_listen(&installation.home, listen)?;
-    }
-    let (record, reused) = ensure_service(&verified, progress).await?;
+    let (record, reused) = match listen {
+        Some(listen) => move_service(&verified, listen, progress).await?,
+        None => ensure_service(&verified, progress).await?,
+    };
     let link = if no_open {
         project
             .as_deref()
@@ -171,6 +171,42 @@ fn project_url(record: &Record, project: &Path) -> Result<String> {
     let fragment =
         serde_urlencoded::to_string([("project", project.to_str().context("non-UTF-8 project")?)])?;
     Ok(format!("{}/#{fragment}", record.url()))
+}
+
+/// Start the GUI on a newly chosen address. The choice is kept only once the
+/// GUI listens there; otherwise the earlier choice comes back, and so does a
+/// GUI that was running. Caller holds the installation and GUI control locks.
+async fn move_service(
+    verified: &crate::artifacts::Verified,
+    listen: SocketAddr,
+    progress: &dyn Fn(Report),
+) -> Result<(Record, bool)> {
+    let home = &verified.installation.home;
+    // A broken settings file is replaced either way.
+    let earlier = state::chosen_listen(home).ok().flatten();
+    let running = state::record(home, &verified.installation.id)?.is_some_and(|r| r.port != 0);
+    state::choose_listen(home, Some(listen))?;
+    let error = match ensure_service(verified, progress).await {
+        Ok(started) => return Ok(started),
+        Err(error) => error,
+    };
+    state::choose_listen(home, earlier)?;
+    let kept = earlier.map_or_else(
+        || "its earlier address".into(),
+        |earlier| earlier.to_string(),
+    );
+    if running {
+        progress(Detail("Restarting GUI on its earlier address"));
+        if ensure_service(verified, progress).await.is_err() {
+            return Err(error.context(format!(
+                "the GUI couldn't move to {listen}, and didn't restart on {kept}; run {} gui start",
+                crate::command_name()
+            )));
+        }
+    }
+    Err(error.context(format!(
+        "the GUI couldn't move to {listen}, so it keeps {kept}"
+    )))
 }
 
 // Caller holds installation and GUI control locks throughout replacement.
@@ -266,7 +302,7 @@ async fn start(verified: &crate::artifacts::Verified, progress: &dyn Fn(Report))
             startup_errors.take(8192).read_to_string(&mut details)?;
             anyhow::bail!(
                 "GUI startup failed: {}. Run {bin} doctor, then retry {bin} gui",
-                details.trim()
+                startup_failure(&details)
             );
         }
         if let Some(ready) = state::record(&installation.home, &installation.id)? {
@@ -365,20 +401,31 @@ const STARTUP_LABELS: &[&str] = &[
     "Starting local GUI service",
 ];
 
+const STARTUP_MARK: &str = "proofstorm-gui-startup:";
+
 fn report_startup(label: &str) {
     if STARTUP_LABELS.contains(&label) {
-        eprintln!("proofstorm-gui-startup:{label}");
+        eprintln!("{STARTUP_MARK}{label}");
     }
+}
+
+/// What a failed worker said, without the status lines already shown as progress.
+fn startup_failure(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|line| !line.starts_with(STARTUP_MARK))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .trim_start_matches("Error: ")
+        .to_owned()
 }
 
 fn startup_progress(bytes: &[u8]) -> Option<&'static str> {
     std::str::from_utf8(bytes)
         .ok()?
         .split_inclusive('\n')
-        .filter_map(|line| {
-            line.strip_suffix('\n')?
-                .strip_prefix("proofstorm-gui-startup:")
-        })
+        .filter_map(|line| line.strip_suffix('\n')?.strip_prefix(STARTUP_MARK))
         .filter_map(|label| {
             STARTUP_LABELS
                 .iter()

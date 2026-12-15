@@ -65,7 +65,9 @@ storm gui start --listen 0.0.0.0:7867
 There is no sign-in: anyone who can reach that address sees your cells. Expose it
 the way you would any dev tool, behind your own firewall, VPN or reverse proxy.
 Other machines get a viewer. Agent launch, the folder picker and local connections
-work only in a browser on the machine running Proofstorm, opened at localhost.
+work only in a browser on the machine running Proofstorm, opened at localhost. So
+listen on all addresses (`0.0.0.0` or `[::]`): a single LAN address has no
+localhost, and every browser, this machine's too, gets the viewer there.
 Serve the GUI at the root of a host or port; a sub-path such as `/proofstorm/`
 doesn't work.
 

@@ -284,19 +284,33 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a str {
     value[name].as_str().unwrap_or("unknown")
 }
 
-/// Says so when other machines can reach the GUI, and what they get.
+/// Says so when other machines can reach the GUI, and what they get. Agent
+/// launch and connections need localhost, which a single LAN address lacks.
 fn shared(value: &Value) -> String {
-    match value["listen"].as_str() {
-        Some(listen)
-            if listen
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|listen| !listen.ip().is_loopback()) =>
-        {
-            format!(
-                "Listening on {listen}: other machines can view it; agent launch and connections work only here, at localhost.\n"
+    let Some(listen) = value["listen"]
+        .as_str()
+        .and_then(|listen| listen.parse::<std::net::SocketAddr>().ok())
+    else {
+        return String::new();
+    };
+    if listen.ip().is_loopback() {
+        String::new()
+    } else if listen.ip().is_unspecified() {
+        format!(
+            "Listening on {listen}: other machines can view it; agent launch and connections work only here, at localhost.\n"
+        )
+    } else {
+        format!(
+            "Listening on {listen} only: every browser gets the viewer. For agent launch and connections here, listen on {} instead.\n",
+            std::net::SocketAddr::new(
+                if listen.is_ipv4() {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                } else {
+                    std::net::Ipv6Addr::UNSPECIFIED.into()
+                },
+                listen.port()
             )
-        }
-        _ => String::new(),
+        )
     }
 }
 
@@ -902,5 +916,20 @@ mod tests {
             &serde_json::json!({"state":"running","url":"http://127.0.0.1:7867","listen":"0.0.0.0:7867"}),
         );
         assert!(shared.contains("Listening on 0.0.0.0:7867: other machines can view it"));
+        let both = human(
+            "gui-status",
+            &serde_json::json!({"state":"running","url":"http://[::1]:7867","listen":"[::]:7867"}),
+        );
+        assert!(both.contains("Listening on [::]:7867: other machines can view it"));
+        // One LAN address has no localhost, so nothing runs actions there.
+        let lan = human(
+            "gui-status",
+            &serde_json::json!({"state":"running","url":"http://192.168.1.20:7867","listen":"192.168.1.20:7867"}),
+        );
+        assert!(
+            lan.contains("Listening on 192.168.1.20:7867 only: every browser gets the viewer")
+                && lan.contains("listen on 0.0.0.0:7867 instead"),
+            "{lan}"
+        );
     }
 }

@@ -77,7 +77,8 @@ async fn post(path: &str, value: Value) -> Result<Value, String> {
 #[derive(Clone, Copy)]
 struct Launcher {
     /// Whether this browser is on the machine running Proofstorm, which alone
-    /// gets the launcher and connections; `None` until the server answers.
+    /// gets the launcher and connections; `None` until the server answers,
+    /// `Some(false)` only when it refuses.
     local: RwSignal<Option<bool>>,
     context: RwSignal<Option<Value>>,
     project: RwSignal<String>,
@@ -118,7 +119,9 @@ pub fn provide_launcher() {
                 abort.abort();
             }
         });
-        // The server refuses the context to browsers on other machines.
+        // The server refuses the context to browsers on other machines. Only that
+        // refusal means another machine; any other failure keeps the launcher
+        // and says what went wrong.
         let response = Request::get("/v1/gui/context")
             .abort_signal(
                 controller
@@ -137,13 +140,17 @@ pub fn provide_launcher() {
         {
             generation.set(value["activation_generation"].as_u64().unwrap_or(0));
             context.set(Some(value));
-        } else if status == 503 {
+        } else if status != 403 {
             error.set(Some(
-                "Could not check installed apps. Reload this page or run proofstorm gui again."
-                    .into(),
+                if status == 503 {
+                    "Could not check installed apps. Reload this page or run proofstorm gui again."
+                } else {
+                    "Could not load the agent launcher. Reload this page or run proofstorm gui again."
+                }
+                .into(),
             ));
         }
-        local.set(Some(context.get_untracked().is_some() || status == 503));
+        local.set(Some(status != 403));
     });
 
     // Existing tabs may acknowledge a focus request. If the browser refuses focus,

@@ -672,6 +672,13 @@ async fn browser_activation_requires_a_fresh_acknowledgement() {
 }
 #[test]
 fn startup_progress_only_relays_complete_known_status_lines() {
+    // A failure says only what went wrong; the status lines were progress.
+    assert_eq!(
+        super::startup_failure(
+            "proofstorm-gui-startup:Checking runtime ownership\nError: the GUI can't listen\n  Can't assign requested address\n"
+        ),
+        "the GUI can't listen\n  Can't assign requested address"
+    );
     assert_eq!(
         super::startup_progress(b"proofstorm-gui-startup:Checking controller health\n"),
         Some("Checking controller health")
@@ -736,8 +743,12 @@ fn a_chosen_listen_address_is_kept_privately_and_a_broken_file_is_refused() {
     let home = tempfile::tempdir().unwrap();
     assert_eq!(state::chosen_listen(home.path()).unwrap(), None);
     let chosen = "0.0.0.0:8080".parse().unwrap();
-    state::choose_listen(home.path(), chosen).unwrap();
+    state::choose_listen(home.path(), Some(chosen)).unwrap();
     assert_eq!(state::chosen_listen(home.path()).unwrap(), Some(chosen));
+    state::choose_listen(home.path(), None).unwrap();
+    assert_eq!(state::chosen_listen(home.path()).unwrap(), None);
+    state::choose_listen(home.path(), None).unwrap();
+    state::choose_listen(home.path(), Some(chosen)).unwrap();
     std::fs::write(
         home.path().join(state::SETTINGS),
         b"{\"listen\":\"nowhere\"}",
@@ -814,7 +825,7 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
         let executable = root.path().join("replacement");
         std::fs::write(
             &executable,
-            "#!/bin/sh\necho replacement-started >&2\nexit 1\n",
+            "#!/bin/sh\necho started >> \"$0.starts\"\necho replacement-started >&2\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -858,17 +869,19 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
                 Some(lease)
             }
         });
-        // Choosing the address it already has keeps the GUI.
-        let chosen = if moved {
-            "127.0.0.1:1".parse().unwrap()
-        } else {
-            record.listen()
-        };
-        state::choose_listen(&verified.installation.home, chosen).unwrap();
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), ensure_service(&verified, &|_| {}))
-                .await
-                .unwrap();
+        // The GUI listens where it was chosen to; moving it is a new choice.
+        let home = &verified.installation.home;
+        state::choose_listen(home, Some(record.listen())).unwrap();
+        let elsewhere = "127.0.0.1:1".parse().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            if moved {
+                move_service(&verified, elsewhere, &|_| {}).await
+            } else {
+                ensure_service(&verified, &|_| {}).await
+            }
+        })
+        .await
+        .unwrap();
         let _lease = releaser.await.unwrap();
         let current =
             state::record(&verified.installation.home, &verified.installation.id).unwrap();
@@ -879,14 +892,20 @@ async fn older_gui_restarts_under_the_control_lock_but_current_and_busy_guis_are
             assert!(result.err().unwrap().to_string().contains("busy"));
             assert_eq!(current.unwrap().instance, record.instance);
         } else {
-            assert!(
-                result
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("replacement-started")
-            );
+            let error = format!("{:#}", result.err().unwrap());
+            assert!(error.contains("replacement-started"), "{error}");
             assert!(current.is_none() || current.unwrap().instance != record.instance);
+        }
+        // A failed move keeps the earlier choice and tries to restart there.
+        let starts = std::fs::read_to_string(root.path().join("replacement.starts"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        if moved {
+            assert_eq!(state::chosen_listen(home).unwrap(), Some(record.listen()));
+            assert_eq!(starts, 2);
+        } else {
+            assert_eq!(starts, usize::from(restarts && !busy));
         }
     }
 }
