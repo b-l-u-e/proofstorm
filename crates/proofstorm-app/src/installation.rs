@@ -15,7 +15,7 @@ use std::{
 
 pub const CATALOG_REGISTRY: &str = "proofstorm-registry.localhost:5000";
 pub const OWNER_LABEL: &str = "proofstorm.dev/installation";
-const MANIFEST: &str = "installation.json";
+pub const MANIFEST: &str = "installation.json";
 /// The saved cells, in the installation home.
 pub const DATABASE: &str = "proofstorm.sqlite3";
 /// Kubelet deletes unused images only at 85% of the node filesystem, which under

@@ -245,11 +245,10 @@ async fn execute(
 /// it is still active, otherwise the new one's doctor. No clear answer, as
 /// from a release older than this check, refuses nothing.
 async fn store_refused(installation: &Managed, home: Option<&Path>, changed: bool) -> bool {
-    let default_home = installation.root.join("state");
-    let home = home.unwrap_or(&default_home);
-    if !home.join("installation.json").exists() {
+    let Some(home) = set_up_home(installation, home) else {
         return false;
-    }
+    };
+    let home = home.as_path();
     if !changed {
         return matches!(
             proofstorm_store::Store::check(home.join(crate::installation::DATABASE)),
@@ -275,10 +274,19 @@ async fn store_refused(installation: &Managed, home: Option<&Path>, changed: boo
                         && check["ok"] == false
                         && check["message"]
                             .as_str()
-                            .is_some_and(|message| message.contains("setup --recreate"))
+                            .is_some_and(|message| message.contains(crate::bootstrap::RECREATE))
                 })
             })
         })
+}
+
+/// The home update gives advice for: the one named, or the managed
+/// installation's own, once setup has created it.
+fn set_up_home(installation: &Managed, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.map_or_else(|| installation.root.join("state"), Path::to_path_buf);
+    home.join(crate::installation::MANIFEST)
+        .exists()
+        .then_some(home)
 }
 
 fn follow_ups(
@@ -288,12 +296,11 @@ fn follow_ups(
     changed: bool,
     store_refused: bool,
 ) -> Vec<FollowUp> {
-    let default_home = installation.root.join("state");
-    let home = home.unwrap_or(&default_home);
+    let Some(home) = set_up_home(installation, home) else {
+        return Vec::new();
+    };
+    let home = home.as_path();
     let mut actions = Vec::new();
-    if !home.join("installation.json").exists() {
-        return actions;
-    }
     let Ok(state) = crate::installation::Installation::load(home) else {
         return vec![FollowUp {
             message:

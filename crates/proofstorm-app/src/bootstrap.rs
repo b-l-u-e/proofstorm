@@ -299,13 +299,17 @@ pub(crate) fn check_verified_runtime(
     healthy(installation, &controller)
 }
 
+/// The command that replaces cells an earlier release saved. Doctor's output
+/// and update's advice look for it in the refusal below.
+pub const RECREATE: &str = "setup --recreate";
+
 /// Whether this release can read the cells saved in `home`, and whether any
-/// are saved. Setup, doctor and update's advice share it (PS-72, PS-73); it
-/// never creates or changes the store.
+/// are saved. Setup and doctor share it, and update reads doctor's answer
+/// (PS-72, PS-73); it never creates or changes the store.
 pub fn store_readable(home: &Path) -> Result<bool> {
     match proofstorm_store::Store::check(home.join(crate::installation::DATABASE)) {
         Err(proofstorm_store::StoreError::EarlierRelease) => bail!(
-            "the saved cells are from an earlier release, and this release can't read them; run {} setup --recreate, which deletes all cells",
+            "the saved cells are from an earlier release, and this release can't read them; run {} {RECREATE}, which deletes all cells",
             crate::command_name()
         ),
         saved => Ok(saved?),

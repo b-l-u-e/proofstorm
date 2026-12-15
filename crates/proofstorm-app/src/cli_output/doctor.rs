@@ -49,7 +49,7 @@ pub(super) fn summary(value: &Value, finish: &Finish) -> String {
     if tally
         .advice
         .iter()
-        .any(|next| next.contains("setup --recreate"))
+        .any(|next| next.contains(proofstorm_app::bootstrap::RECREATE))
     {
         tally.advice.retain(|next| !next.ends_with(" setup."));
     }
